@@ -1,8 +1,8 @@
 {
   "name": "code-mark-highlighter",
-  "displayName": "Code Mark Highlighter",
-  "description": "Highlight code blocks with custom colors and tags. Highlights persist based on code content — not line numbers — and survive edits and restarts.",
-  "version": "1.1.0",
+  "displayName": "Code Mark: Highlight, Annotate & Bookmark Code",
+  "description": "Highlight important code and add notes without changing your files. Highlights stay on the code as you edit, and AI assistants like Copilot and Claude can use them to show you the bugs they find.",
+  "version": "1.1.1",
   "publisher": "KSHYKR",
   "license": "MIT",
   "repository": {
@@ -18,11 +18,16 @@
   ],
   "keywords": [
     "highlight",
+    "annotate",
     "bookmark",
+    "bookmarks",
+    "notes",
+    "code review",
     "tags",
-    "code",
-    "navigator",
-    "code mark"
+    "code mark",
+    "ai",
+    "copilot",
+    "claude"
   ],
   "activationEvents": [
     "onStartupFinished"

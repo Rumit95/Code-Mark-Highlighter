@@ -1,3 +1,6 @@
+.agents/**
+.claude/**
+.github/**
 .vscode/**
 .vscode-test/**
 **/*.ts

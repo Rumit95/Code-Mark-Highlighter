@@ -1,8 +1,35 @@
-# Code Mark Highlighter
+# Code Mark: Highlight, Annotate & Bookmark Code
 
-Highlight code in color, add a note, and find it again later. Highlights stay on your code even when it moves or changes.
+**Mark the code that matters, say why, and get back to it in one click.** You can do it yourself, or let Claude and Copilot highlight the bugs they find, right in your editor.
 
-## Highlight code
+Big codebases are hard to keep in your head. Bookmarks don't say why you left them, and `TODO` comments change the code itself. Code Mark puts a color and a note on any piece of code **without editing your source files**, and the highlight stays with that code as it moves and changes.
+
+**Use it to:**
+
+- **Review code:** mark bugs, risks and questions as you read
+- **Learn a new codebase:** highlight the key parts and note what they do
+- **Pick up where you left off:** see everything you marked in one list
+- **Work with your team:** share highlights through Git
+- **Work with AI:** see exactly which lines your assistant means
+
+## Let AI show you, not just tell you
+
+AI assistants usually describe a problem in chat and leave you to find the code. With Code Mark, they can highlight the exact lines in your editor and add the reason. Try asking:
+
+- *"Highlight the bugs you find in this file."*
+- *"Mark the parts I should read first to understand this project."*
+- *"Highlight what you changed and what I should double-check."*
+
+![Setting up AI assistants, and the command an assistant runs to highlight a bug](resources/demo/ai.gif)
+
+| Assistant | Setup |
+|---|---|
+| GitHub Copilot in VS Code | None, in recent VS Code versions |
+| Claude Code, ChatGPT (Codex) | Run **Code Mark: Let AI Assistants Highlight Code** once per project |
+
+This works best with [Node.js](https://nodejs.org) installed.
+
+## Highlight code yourself
 
 Select code, right-click, and choose **Code Mark: Highlight Code**. Pick a color, then a tag or your own note.
 
@@ -19,19 +46,6 @@ Highlights follow your code when you edit it, re-indent it, or rename the file i
 Open **Code Mark** in the Activity Bar. Click a card to jump to its code, or point at it to change its tag, color or opacity, hide it, or remove it.
 
 ![Jumping to code, searching, changing a color, removing and undoing](resources/demo/sidebar.gif)
-
-## Let AI assistants highlight code
-
-Assistants can mark bugs or explain code right in your editor. Try asking: *"Highlight the risky parts of this file."*
-
-![Setting up AI assistants, and the command an assistant runs to highlight a bug](resources/demo/ai.gif)
-
-| Assistant | Setup |
-|---|---|
-| GitHub Copilot in VS Code | None, in recent VS Code versions |
-| Claude Code, ChatGPT (Codex) | Run **Code Mark: Let AI Assistants Highlight Code** once per project |
-
-This works best with [Node.js](https://nodejs.org) installed.
 
 ## Shortcuts
 
