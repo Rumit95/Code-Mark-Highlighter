@@ -1,248 +1,407 @@
 // src/highlightMatcher.ts
-// Content-based matching: finds where a stored highlight lives in the current document
-// Uses exact hash match first, then fuzzy substring search as fallback.
+// Content-based matching: finds where a stored highlight lives in a text.
+// Deliberately free of any VS Code dependency so it can be unit tested.
 
-import * as vscode from "vscode";
 import * as crypto from "crypto";
+
+/** The part of a highlight that is needed to find it again. */
+export interface Anchor {
+  codeSnippet: string;
+  contextBefore?: string;
+  contextAfter?: string;
+  /** True when identical code existed elsewhere in the file when this was saved. */
+  duplicated?: boolean;
+}
+
+/** Character offsets into the searched text; `end` is exclusive. */
+export interface TextRange {
+  start: number;
+  end: number;
+}
+
+/** How much surrounding text is stored on each side of a highlight. */
+export const CONTEXT_LENGTH = 120;
+
+/** A copy of duplicated code only counts as ours if a neighbour is at least this similar. */
+const MIN_CONTEXT_SCORE = 0.5;
+const MIN_NORMALIZED_LENGTH = 4;
+const MIN_FUZZY_LENGTH = 10;
+const MAX_FUZZY_LENGTH = 20000;
+/** Above this many copies, contexts are compared by common prefix/suffix only. */
+const MAX_SCORED_COPIES = 200;
 
 export function hashText(text: string): string {
   return crypto.createHash("sha256").update(text, "utf8").digest("hex");
 }
 
 /**
- * Attempt to find the range in `document` where `snippet` lives.
- * Strategy:
- *  1. Exact text search (fast, handles whitespace normalization)
- *  2. Fuzzy search using sliding window similarity (handles minor edits)
- *
- * Returns null if no sufficiently similar region is found.
+ * Find the region of `text` where `anchor` lives, or null.
+ *  1. Exact text
+ *  2. Same text, different whitespace (reindented, CRLF/LF, rewrapped)
+ *  3. Fuzzy: the most similar group of lines
+ * When several places match, the surrounding text decides.
  */
-export function findRangeInDocument(
-  document: vscode.TextDocument,
-  snippet: string,
-  storedHash: string,
-  fuzzyThreshold: number = 0.75,
-  contextBefore: string = "",
-  contextAfter: string = ""
-): vscode.Range | null {
-  const docText = document.getText();
+export function findMatch(
+  text: string,
+  anchor: Anchor,
+  fuzzyThreshold: number = 0.75
+): TextRange | null {
+  const snippet = anchor.codeSnippet;
+  if (!snippet.trim()) { return null; }
 
-  // --- 1. Exact match (fastest) ---
-  const exactIdx = findBestExactMatch(
-    docText,
-    snippet,
-    contextBefore,
-    contextAfter
-  );
-  if (exactIdx !== -1) {
-    const start = document.positionAt(exactIdx);
-    const end = document.positionAt(exactIdx + snippet.length);
-    return new vscode.Range(start, end);
+  const exact = pickByContext(text, anchor, occurrences(text, snippet).map(
+    (start) => ({ start, end: start + snippet.length })
+  ));
+  if (exact) { return exact; }
+
+  const needle = collapse(snippet);
+  if (needle.length >= MIN_NORMALIZED_LENGTH) {
+    const doc = indexText(text);
+    const normalized = pickByContext(text, anchor, occurrences(doc.collapsed, needle).map(
+      (at) => ({
+        start: doc.offsets[at],
+        end: doc.offsets[at + needle.length - 1] + 1,
+      })
+    ));
+    if (normalized) { return normalized; }
   }
 
-  // --- 2. Normalized whitespace match ---
-  const normalSnippet = normalizeWhitespace(snippet);
-  const normalDoc = normalizeWhitespace(docText);
-  const normalIdx = normalDoc.indexOf(normalSnippet);
-  if (normalIdx !== -1) {
-    // Map normalized index back to original document position
-    const origIdx = mapNormalizedToOriginal(docText, normalIdx);
-    if (origIdx !== -1) {
-      const start = document.positionAt(origIdx);
-      const end = document.positionAt(origIdx + snippet.length);
-      return new vscode.Range(start, end);
-    }
-  }
-
-  // --- 3. Fuzzy sliding-window search ---
-  // Only do this for reasonably sized snippets (avoid O(n^2) on huge files)
-  const snippetLen = snippet.length;
-  const docLen = docText.length;
-
-  if (snippetLen < 10 || snippetLen > 5000) {
+  if (needle.length < MIN_FUZZY_LENGTH || snippet.length > MAX_FUZZY_LENGTH) {
     return null;
   }
-
-  // Search in blocks: use line-granularity to find candidate regions
-  const snippetLines = snippet.split("\n");
-  const firstLine = snippetLines[0].trim();
-  const lastLine = snippetLines[snippetLines.length - 1].trim();
-
-  if (!firstLine) { return null; }
-
-  // Find candidate starting lines
-  let bestRange: vscode.Range | null = null;
-  let bestScore = 0;
-
-  for (let lineIdx = 0; lineIdx < document.lineCount; lineIdx++) {
-    const lineText = document.lineAt(lineIdx).text.trim();
-
-    // Quick filter: first line must be at least 60% similar
-    if (firstLine.length > 3 && similarity(lineText, firstLine) < 0.6) {
-      continue;
-    }
-
-    // Found a candidate start — extract the same number of lines
-    const endLineIdx = Math.min(
-      lineIdx + snippetLines.length - 1,
-      document.lineCount - 1
-    );
-    const candidateStart = document.lineAt(lineIdx).range.start;
-    const candidateEnd = document.lineAt(endLineIdx).range.end;
-    const candidate = document.getText(new vscode.Range(candidateStart, candidateEnd));
-
-    const score = similarity(candidate, snippet);
-    if (score > bestScore && score >= fuzzyThreshold) {
-      bestScore = score;
-
-      // Narrow the range to just the matching content (trim leading/trailing whitespace diff)
-      const trimmedCandidate = candidate.trimStart();
-      const leadingWhitespace = candidate.length - trimmedCandidate.length;
-      const adjustedStart = document.positionAt(
-        document.offsetAt(candidateStart) + leadingWhitespace
-      );
-      bestRange = new vscode.Range(adjustedStart, candidateEnd);
-    }
-  }
-
-  if (bestRange) {
-    return bestRange;
-  }
-
-  // --- 4. Hash match on lines (handles reformatting) ---
-  // Try hashing each line-group of the same size as the snippet lines
-  const snippetLineCount = snippetLines.length;
-  for (let i = 0; i <= document.lineCount - snippetLineCount; i++) {
-    const start = document.lineAt(i).range.start;
-    const end = document.lineAt(i + snippetLineCount - 1).range.end;
-    const block = document.getText(new vscode.Range(start, end));
-    if (hashText(block) === storedHash) {
-      return new vscode.Range(start, end);
-    }
-  }
-
-  return null;
+  return findFuzzy(text, anchor, fuzzyThreshold);
 }
 
-function findBestExactMatch(
-  documentText: string,
-  snippet: string,
-  contextBefore: string,
-  contextAfter: string
-): number {
-  let bestIndex = -1;
-  let bestScore = -1;
-  let searchFrom = 0;
+/** Build the stored form of the code at `range`. */
+export function createAnchor(text: string, range: TextRange): Required<Anchor> {
+  const codeSnippet = text.slice(range.start, range.end);
+  const needle = collapse(codeSnippet);
+  return {
+    codeSnippet,
+    contextBefore: text.slice(Math.max(0, range.start - CONTEXT_LENGTH), range.start),
+    contextAfter: text.slice(range.end, range.end + CONTEXT_LENGTH),
+    duplicated: needle.length > 0 &&
+      occurrences(indexText(text).collapsed, needle, 2).length > 1,
+  };
+}
 
-  while (searchFrom <= documentText.length - snippet.length) {
-    const index = documentText.indexOf(snippet, searchFrom);
-    if (index === -1) { break; }
+// ─── Context ─────────────────────────────────────────────────────────────────
 
-    if (!contextBefore && !contextAfter) { return index; }
+function pickByContext(
+  text: string,
+  anchor: Anchor,
+  candidates: TextRange[]
+): TextRange | null {
+  if (candidates.length === 0) { return null; }
 
-    const before = documentText.slice(
-      Math.max(0, index - contextBefore.length),
-      index
-    );
-    const afterStart = index + snippet.length;
-    const after = documentText.slice(afterStart, afterStart + contextAfter.length);
-    const score = scoreContext(before, after, contextBefore, contextAfter);
-    if (score > bestScore) {
-      bestIndex = index;
-      bestScore = score;
-    }
-
-    searchFrom = index + 1;
+  const cheap = candidates.length > MAX_SCORED_COPIES;
+  let pool = candidates;
+  if (cheap) {
+    pool = [candidates.reduce((best, c) =>
+      commonContextLength(text, anchor, c) > commonContextLength(text, anchor, best) ? c : best
+    )];
   }
 
-  return bestIndex;
+  let best: TextRange | null = null;
+  let bestScore = -1;
+  for (const candidate of pool) {
+    const context = scoreContext(text, anchor, candidate);
+    if (!context.acceptable) { continue; }
+    if (context.average > bestScore) {
+      best = candidate;
+      bestScore = context.average;
+    }
+  }
+  return best;
 }
 
 function scoreContext(
-  actualBefore: string,
-  actualAfter: string,
-  expectedBefore: string,
-  expectedAfter: string
-): number {
-  let total = 0;
-  let count = 0;
-
-  if (expectedBefore) {
-    total += contextSimilarity(actualBefore, expectedBefore);
-    count++;
+  text: string,
+  anchor: Anchor,
+  range: TextRange
+): { average: number; acceptable: boolean } {
+  const before = anchor.contextBefore ?? "";
+  const after = anchor.contextAfter ?? "";
+  const scores: number[] = [];
+  if (collapse(before).length >= 3) {
+    scores.push(similarity(text.slice(Math.max(0, range.start - before.length), range.start), before));
   }
-  if (expectedAfter) {
-    total += contextSimilarity(actualAfter, expectedAfter);
-    count++;
+  if (collapse(after).length >= 3) {
+    scores.push(similarity(text.slice(range.end, range.end + after.length), after));
   }
-
-  return count === 0 ? 0 : total / count;
+  if (scores.length === 0) { return { average: 0, acceptable: true }; }
+  return {
+    average: scores.reduce((sum, s) => sum + s, 0) / scores.length,
+    // Code that was unique may have been moved, so any context is fine. Code that
+    // had copies must still have a familiar neighbour, or we'd adopt a copy.
+    acceptable: !anchor.duplicated || Math.max(...scores) >= MIN_CONTEXT_SCORE,
+  };
 }
 
-function contextSimilarity(actual: string, expected: string): number {
-  const normalizedActual = normalizeWhitespace(actual);
-  const normalizedExpected = normalizeWhitespace(expected);
-  if (normalizedActual.length < 3 || normalizedExpected.length < 3) {
-    return normalizedActual === normalizedExpected ? 1 : 0;
+function commonContextLength(text: string, anchor: Anchor, range: TextRange): number {
+  const before = anchor.contextBefore ?? "";
+  const after = anchor.contextAfter ?? "";
+  let b = 0;
+  while (b < before.length && b < range.start &&
+    before[before.length - 1 - b] === text[range.start - 1 - b]) { b++; }
+  let a = 0;
+  while (a < after.length && after[a] === text[range.end + a]) { a++; }
+  return a + b;
+}
+
+// ─── Fuzzy search ────────────────────────────────────────────────────────────
+
+function findFuzzy(text: string, anchor: Anchor, threshold: number): TextRange | null {
+  const doc = indexText(text);
+  const lines = doc.lines;
+  const snippetLines = indexLines(anchor.codeSnippet);
+
+  // Number each distinct trigram of the snippet and count how often it occurs.
+  const ids = new Map<number, number>();
+  const wanted: number[] = [];
+  let total = 0;
+  for (const line of snippetLines) {
+    for (const gram of line.grams) {
+      let id = ids.get(gram);
+      if (id === undefined) {
+        id = wanted.length;
+        ids.set(gram, id);
+        wanted.push(0);
+      }
+      wanted[id]++;
+      total++;
+    }
   }
-  return similarity(normalizedActual, normalizedExpected);
+
+  const hits: number[][] = [];
+  const hitSums = new Float64Array(lines.length + 1);
+  const gramSums = new Float64Array(lines.length + 1);
+  lines.forEach((line, i) => {
+    const lineHits: number[] = [];
+    for (const gram of line.grams) {
+      const id = ids.get(gram);
+      if (id !== undefined) { lineHits.push(id); }
+    }
+    hits.push(lineHits);
+    hitSums[i + 1] = hitSums[i] + lineHits.length;
+    gramSums[i + 1] = gramSums[i] + line.grams.length;
+  });
+
+  const dice = (shared: number, size: number) => (2 * shared) / (size + total);
+  // Dice punishes inserted lines heavily in short snippets, so also accept a
+  // window that still contains nearly all of the original code.
+  const accepts = (shared: number, size: number) =>
+    dice(shared, size) >= threshold ||
+    (total >= 20 && (0.9 * shared) / total >= threshold);
+
+  const seen = new Int32Array(wanted.length);
+  const sharedGrams = (from: number, to: number): number => {
+    seen.fill(0);
+    let shared = 0;
+    for (let i = from; i < to; i++) {
+      for (const id of hits[i]) {
+        if (seen[id] < wanted[id]) { seen[id]++; shared++; }
+      }
+    }
+    return shared;
+  };
+
+  const sameLine = (line: number, snippetLine: number): boolean => {
+    const a = lines[line].grams;
+    const b = snippetLines[snippetLine].grams;
+    return a.length === b.length && a.every((gram, i) => gram === b[i]);
+  };
+
+  let best: { from: number; to: number; rank: number } | null = null;
+  const consider = (from: number, to: number): void => {
+    if (from < 0 || to > lines.length || to <= from) { return; }
+    const size = gramSums[to] - gramSums[from];
+    const shared = sharedGrams(from, to);
+    if (!accepts(shared, size)) { return; }
+    const score = dice(shared, size);
+    if (best && score + 0.25 <= best.rank) { return; }
+    const context = scoreContext(text, anchor, { start: lines[from].start, end: lines[to - 1].end });
+    if (!context.acceptable) { return; }
+    // Unchanged first and last lines show that these are the right edges.
+    const edges = Number(sameLine(from, 0)) + Number(sameLine(to - 1, snippetLines.length - 1));
+    const rank = score + 0.15 * context.average + 0.05 * edges;
+    if (!best || rank > best.rank) { best = { from, to, rank }; }
+  };
+
+  const minLines = Math.max(1, Math.floor(snippetLines.length * 0.6));
+  const maxLines = Math.ceil(snippetLines.length * 1.6) + 2;
+  for (let from = 0; from < lines.length; from++) {
+    if (hits[from].length === 0) { continue; }
+    // Cheap upper bound from prefix sums picks the one window size worth scoring.
+    let bestTo = -1;
+    let bestBound = 0;
+    for (let count = minLines; count <= maxLines && from + count <= lines.length; count++) {
+      const size = gramSums[from + count] - gramSums[from];
+      if (size > total * 2.5) { break; }
+      const shared = Math.min(hitSums[from + count] - hitSums[from], total);
+      if (!accepts(shared, size)) { continue; }
+      const bound = dice(shared, size);
+      if (bound > bestBound) { bestBound = bound; bestTo = from + count; }
+    }
+    if (bestTo !== -1) { consider(from, bestTo); }
+  }
+  if (!best) { return null; }
+
+  // The bound may be off by a line or two; polish the edges.
+  const { from, to } = best as { from: number; to: number };
+  for (let df = -2; df <= 2; df++) {
+    for (let dt = -3; dt <= 3; dt++) { consider(from + df, to + dt); }
+  }
+
+  const chosen = includeRewrittenEdges(
+    text, anchor, lines, snippetLines, best as { from: number; to: number }
+  );
+  return narrowToSelection(text, anchor, {
+    start: lines[chosen.from].start,
+    end: lines[chosen.to - 1].end,
+  });
 }
 
 /**
- * Similarity ratio between two strings using a simple character n-gram approach.
- * Returns a value between 0 (completely different) and 1 (identical).
+ * A completely rewritten first or last line scores better when left out. If the
+ * window starts at the snippet's second line, the line above is the rewritten
+ * first one, unless it is a line that already preceded the snippet. Same below.
  */
-function similarity(a: string, b: string): number {
-  if (a === b) { return 1; }
-  if (a.length === 0 || b.length === 0) { return 0; }
+function includeRewrittenEdges(
+  text: string,
+  anchor: Anchor,
+  lines: IndexedLine[],
+  snippetLines: IndexedLine[],
+  window: { from: number; to: number }
+): { from: number; to: number } {
+  let { from, to } = window;
+  const lineText = (i: number) => collapse(text.slice(lines[i].start, lines[i].end));
+  const snippetText = (i: number) =>
+    collapse(anchor.codeSnippet.slice(snippetLines[i].start, snippetLines[i].end));
+  const neighbour = (context: string | undefined, at: 0 | -1) =>
+    collapse((context ?? "").trim().split("\n").at(at) ?? "");
 
-  // Use trigram similarity for efficiency
-  const trigramsA = getTrigrams(a);
-  const trigramsB = getTrigrams(b);
-
-  if (trigramsA.size === 0 && trigramsB.size === 0) { return 1; }
-  if (trigramsA.size === 0 || trigramsB.size === 0) { return 0; }
-
-  let intersection = 0;
-  for (const t of trigramsA) {
-    if (trigramsB.has(t)) { intersection++; }
+  const count = snippetLines.length;
+  if (count >= 3 && to - from < count) {
+    if (from > 0 && lineText(from) === snippetText(1) &&
+      lineText(from - 1) !== neighbour(anchor.contextBefore, -1)) { from--; }
+    if (to < lines.length && to - from < count && lineText(to - 1) === snippetText(count - 2) &&
+      lineText(to) !== neighbour(anchor.contextAfter, 0)) { to++; }
   }
-
-  return (2 * intersection) / (trigramsA.size + trigramsB.size);
+  return { from, to };
 }
 
-function getTrigrams(str: string): Set<string> {
-  const s = str.toLowerCase().replace(/\s+/g, " ");
-  const trigrams = new Set<string>();
-  for (let i = 0; i < s.length - 2; i++) {
-    trigrams.add(s.slice(i, i + 3));
+/** Fuzzy search works on whole lines; restore edges that were mid-line. */
+function narrowToSelection(text: string, anchor: Anchor, range: TextRange): TextRange {
+  const snippet = anchor.codeSnippet.trim();
+  let { start, end } = range;
+
+  if (/\S[^\n]*$/.test(anchor.contextBefore ?? "")) {
+    const at = text.slice(start, end).split("\n")[0].indexOf(snippet.slice(0, 8));
+    if (at > 0) { start += at; }
   }
-  return trigrams;
+  if (/^[^\r\n]*\S/.test(anchor.contextAfter ?? "")) {
+    const tail = snippet.slice(-8);
+    const lastLineStart = Math.max(start, text.lastIndexOf("\n", end - 1) + 1);
+    const at = text.slice(lastLineStart, end).lastIndexOf(tail);
+    if (at !== -1) { end = lastLineStart + at + tail.length; }
+  }
+  return end > start ? { start, end } : range;
 }
 
-function normalizeWhitespace(text: string): string {
-  return text.replace(/\r\n/g, "\n").replace(/[ \t]+/g, " ");
+// ─── Text helpers ────────────────────────────────────────────────────────────
+
+interface IndexedLine { start: number; end: number; grams: Int32Array; }
+
+interface IndexedText {
+  text: string;
+  /** Text with every whitespace run collapsed to one space. */
+  collapsed: string;
+  /** offsets[i] is the position in `text` of collapsed[i]. */
+  offsets: Int32Array;
+  /** Non-blank lines, without surrounding whitespace. */
+  readonly lines: IndexedLine[];
 }
 
-function mapNormalizedToOriginal(original: string, normalizedIdx: number): number {
-  // Walk through original counting normalized characters
-  let normalCount = 0;
-  let i = 0;
-  while (i < original.length && normalCount < normalizedIdx) {
-    const ch = original[i];
-    if (ch === "\r" && original[i + 1] === "\n") {
-      i += 2;
-      normalCount++;
-    } else if (ch === " " || ch === "\t") {
-      // Skip consecutive spaces/tabs (they become one space in normalized)
-      while (i < original.length && (original[i] === " " || original[i] === "\t")) {
-        i++;
-      }
-      normalCount++;
-    } else {
-      i++;
-      normalCount++;
+let lastIndexed: IndexedText | undefined;
+
+/** Index a text, reusing the previous result: highlights are looked up file by file. */
+function indexText(text: string): IndexedText {
+  if (lastIndexed?.text === text) { return lastIndexed; }
+  const offsets = new Int32Array(text.length);
+  let collapsed = "";
+  let inSpace = false;
+  for (let i = 0; i < text.length; i++) {
+    const space = /\s/.test(text[i]);
+    if (space && inSpace) { continue; }
+    offsets[collapsed.length] = i;
+    collapsed += space ? " " : text[i];
+    inSpace = space;
+  }
+  let lines: IndexedLine[] | undefined;
+  lastIndexed = {
+    text,
+    collapsed,
+    offsets,
+    get lines() { return (lines ??= indexLines(text)); },
+  };
+  return lastIndexed;
+}
+
+function indexLines(text: string): IndexedLine[] {
+  const result: IndexedLine[] = [];
+  let lineStart = 0;
+  for (const raw of text.split("\n")) {
+    const trimmed = raw.trim();
+    if (trimmed) {
+      const start = lineStart + raw.indexOf(trimmed);
+      // Line breaks take part, so that short lines such as "}" count too.
+      result.push({
+        start,
+        end: start + trimmed.length,
+        grams: trigrams(`\n${collapse(trimmed).toLowerCase()}\n`),
+      });
     }
+    lineStart += raw.length + 1;
   }
-  return i < original.length ? i : -1;
+  return result;
+}
+
+function trigrams(s: string): Int32Array {
+  const grams = new Int32Array(Math.max(0, s.length - 2));
+  for (let i = 0; i < grams.length; i++) {
+    grams[i] = Math.imul(s.charCodeAt(i), 0x2c1b3c6d) ^
+      Math.imul(s.charCodeAt(i + 1), 0x297a2d39) ^
+      Math.imul(s.charCodeAt(i + 2), 0x1b56c4e9);
+  }
+  return grams;
+}
+
+/** Dice similarity over distinct trigrams, ignoring case and whitespace differences. */
+export function similarity(a: string, b: string): number {
+  const x = collapse(a).toLowerCase();
+  const y = collapse(b).toLowerCase();
+  if (x === y) { return 1; }
+  const gramsX = new Set(trigrams(x));
+  const gramsY = new Set(trigrams(y));
+  if (gramsX.size === 0 || gramsY.size === 0) { return 0; }
+  let shared = 0;
+  for (const gram of gramsX) {
+    if (gramsY.has(gram)) { shared++; }
+  }
+  return (2 * shared) / (gramsX.size + gramsY.size);
+}
+
+function collapse(text: string): string {
+  return text.trim().replace(/\s+/g, " ");
+}
+
+function occurrences(text: string, needle: string, limit = Infinity): number[] {
+  const found: number[] = [];
+  let at = text.indexOf(needle);
+  while (at !== -1 && found.length < limit) {
+    found.push(at);
+    at = text.indexOf(needle, at + 1);
+  }
+  return found;
 }

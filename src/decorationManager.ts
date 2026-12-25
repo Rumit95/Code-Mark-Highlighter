@@ -1,176 +1,86 @@
 // src/decorationManager.ts
-// Manages TextEditorDecorationType lifecycle — one type per color, reused across editors.
+// Manages TextEditorDecorationType lifecycle — one type per style, reused across editors.
 
 import * as vscode from "vscode";
 import { Highlight } from "./types";
-import { findRangeInDocument } from "./highlightMatcher";
+import { locateHighlight } from "./highlightLocator";
+import { getDefaultOpacity } from "./workspace";
 
 // Cache of decoration types keyed by color, opacity, and background visibility.
 const decorationTypeCache = new Map<string, vscode.TextEditorDecorationType>();
 
 /**
- * Get or create a decoration type for a given hex color.
+ * Get or create the decoration type for a style.
  * Decoration types are expensive — we reuse them.
  */
-export function getOrCreateDecorationType(
+function getOrCreateDecorationType(
+  key: string,
   color: string,
   opacity: number,
   backgroundVisible: boolean
 ): vscode.TextEditorDecorationType {
-  const cacheKey = `${color}:${opacity}:${backgroundVisible}`;
-  const cached = decorationTypeCache.get(cacheKey);
+  const cached = decorationTypeCache.get(key);
   if (cached) { return cached; }
 
-  const backgroundColor = backgroundVisible
-    ? hexToRgba(color, opacity)
-    : "transparent";
-  const border = backgroundVisible
-    ? `1px solid ${hexToRgba(color, opacity)}`
-    : "none";
-
   const decorationType = vscode.window.createTextEditorDecorationType({
-    backgroundColor,
-    border,
+    backgroundColor: backgroundVisible ? hexToRgba(color, opacity) : "transparent",
+    border: backgroundVisible ? `1px solid ${hexToRgba(color, opacity)}` : "none",
     borderRadius: "2px",
     overviewRulerColor: hexToRgba(color, 1),
     overviewRulerLane: vscode.OverviewRulerLane.Right,
-    // Subtle gutter indicator
-    gutterIconPath: undefined,
-    // Light theme gets a slightly darker tint
-    light: {
-      backgroundColor,
-      border,
-    },
-    dark: {
-      backgroundColor,
-      border,
-    },
   });
-
-  decorationTypeCache.set(cacheKey, decorationType);
+  decorationTypeCache.set(key, decorationType);
   return decorationType;
 }
 
-/**
- * Apply highlights for a given editor.
- * Groups highlights by color for efficient setDecorations calls.
- */
+/** Draw the given highlights in an editor, replacing what was drawn before. */
 export function applyHighlightsToEditor(
   editor: vscode.TextEditor,
-  highlights: Highlight[],
-  fuzzyThreshold: number = 0.75
+  highlights: Highlight[]
 ): void {
-  // Clear all existing decorations first
-  for (const [, decType] of decorationTypeCache) {
-    editor.setDecorations(decType, []);
-  }
-
-  if (highlights.length === 0) { return; }
-
-  // Group by color
-  const byStyle = new Map<string, {
-    color: string;
-    opacity: number;
-    backgroundVisible: boolean;
-    decorations: vscode.DecorationOptions[];
-  }>();
-  const defaultOpacity = vscode.workspace
-    .getConfiguration("codemark")
-    .get<number>("highlightOpacity", 0.28);
+  const byType = new Map<vscode.TextEditorDecorationType, vscode.DecorationOptions[]>();
+  const defaultOpacity = getDefaultOpacity();
 
   for (const h of highlights) {
-    const range = findRangeInDocument(
-      editor.document,
-      h.codeSnippet,
-      h.codeHash,
-      fuzzyThreshold,
-      h.contextBefore,
-      h.contextAfter
-    );
+    const range = locateHighlight(editor.document, h);
     if (!range) { continue; }
 
     const opacity = h.opacity ?? defaultOpacity;
     const backgroundVisible = h.backgroundVisible !== false;
-    const styleKey = `${h.color}:${opacity}:${backgroundVisible}`;
-    if (!byStyle.has(styleKey)) {
-      byStyle.set(styleKey, {
-        color: h.color,
-        opacity,
-        backgroundVisible,
-        decorations: [],
-      });
-    }
-
-    const hoverMsg = new vscode.MarkdownString(
-      `**Code Mark** — \`${h.tag || "No tag"}\`\n\n` +
-      `*${new Date(h.createdAt).toLocaleDateString()}*`
+    const type = getOrCreateDecorationType(
+      `${h.color}:${opacity}:${backgroundVisible}`,
+      h.color,
+      opacity,
+      backgroundVisible
     );
-    hoverMsg.isTrusted = true;
-
-    byStyle.get(styleKey)!.decorations.push({
-      range,
-      hoverMessage: hoverMsg,
-    });
+    if (!byType.has(type)) { byType.set(type, []); }
+    byType.get(type)!.push({ range, hoverMessage: createHover(h) });
   }
 
-  // Apply decorations per color group
-  for (const style of byStyle.values()) {
-    const decType = getOrCreateDecorationType(
-      style.color,
-      style.opacity,
-      style.backgroundVisible
-    );
-    editor.setDecorations(decType, style.decorations);
+  for (const type of decorationTypeCache.values()) {
+    editor.setDecorations(type, byType.get(type) ?? []);
   }
 }
 
 /**
- * Clear all Code Mark decorations from an editor.
+ * Tags can come from a shared codemark.json, so they are escaped and the hover is
+ * not trusted: otherwise a tag could contain links that run VS Code commands.
  */
-export function clearAllDecorations(editor: vscode.TextEditor): void {
-  for (const [, decType] of decorationTypeCache) {
-    editor.setDecorations(decType, []);
+export function createHover(h: Highlight): vscode.MarkdownString {
+  const hover = new vscode.MarkdownString("**Code Mark** — ");
+  hover.appendText(h.tag || "No tag");
+  const created = new Date(h.createdAt);
+  if (!isNaN(created.getTime())) {
+    hover.appendMarkdown(`\n\n*${created.toLocaleDateString()}*`);
   }
+  return hover;
 }
 
-/**
- * Dispose all decoration types. Call on extension deactivate.
- */
+/** Dispose all decoration types. */
 export function disposeAllDecorations(): void {
-  for (const [, decType] of decorationTypeCache) {
-    decType.dispose();
-  }
+  for (const type of decorationTypeCache.values()) { type.dispose(); }
   decorationTypeCache.clear();
 }
-
-/**
- * Find which highlight the cursor is currently inside (if any).
- * Returns the highlight ID or undefined.
- */
-export function findHighlightAtCursor(
-  editor: vscode.TextEditor,
-  highlights: Highlight[],
-  fuzzyThreshold: number = 0.75
-): Highlight | undefined {
-  const cursorPos = editor.selection.active;
-
-  for (const h of highlights) {
-    const range = findRangeInDocument(
-      editor.document,
-      h.codeSnippet,
-      h.codeHash,
-      fuzzyThreshold,
-      h.contextBefore,
-      h.contextAfter
-    );
-    if (range && range.contains(cursorPos)) {
-      return h;
-    }
-  }
-  return undefined;
-}
-
-// --- Utility ---
 
 function hexToRgba(hex: string, alpha: number): string {
   const clean = hex.replace("#", "");

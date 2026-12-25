@@ -1,6 +1,6 @@
 # Code Mark Highlighter — One-Click Build Script
 # Double-click this file or run: powershell -ExecutionPolicy Bypass -File build.ps1
-# It will: install deps → copy icon → compile TypeScript → package .vsix
+# It will: install deps → compile TypeScript → package .vsix
 
 Write-Host ""
 Write-Host "========================================" -ForegroundColor Cyan
@@ -12,26 +12,9 @@ $ErrorActionPreference = "Stop"
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $ScriptDir
 
-# ── Step 1: Copy icon ─────────────────────────────────────────────────────────
-Write-Host "[1/4] Copying icon..." -ForegroundColor Yellow
-$IconSrc = "C:\Users\rumit\.gemini\antigravity\brain\5453c8c8-ed29-4a99-8354-4983326d4b78\devmarks_icon_1775320581050.png"
-$IconDst = "resources\devmarks-icon.png"
-if (Test-Path $IconSrc) {
-    Copy-Item $IconSrc -Destination $IconDst -Force
-    Write-Host "    Icon copied OK" -ForegroundColor Green
-} elseif (Test-Path $IconDst) {
-    Write-Host "    Icon already exists, skipping" -ForegroundColor Gray
-} else {
-    Write-Host "    WARNING: Icon not found — extension will still work, just without marketplace icon" -ForegroundColor DarkYellow
-    # Remove icon reference from package.json so vsce doesn't fail
-    $pkg = Get-Content "package.json" -Raw | ConvertFrom-Json
-    $pkg.PSObject.Properties.Remove("icon")
-    $pkg | ConvertTo-Json -Depth 20 | Set-Content "package.json"
-}
-
-# ── Step 2: npm install ───────────────────────────────────────────────────────
+# ── Step 1: npm install ───────────────────────────────────────────────────────
 Write-Host ""
-Write-Host "[2/4] Installing dependencies (npm install)..." -ForegroundColor Yellow
+Write-Host "[1/3] Installing dependencies (npm install)..." -ForegroundColor Yellow
 npm install
 if ($LASTEXITCODE -ne 0) {
     Write-Host "ERROR: npm install failed!" -ForegroundColor Red
@@ -39,9 +22,9 @@ if ($LASTEXITCODE -ne 0) {
 }
 Write-Host "    Dependencies installed OK" -ForegroundColor Green
 
-# ── Step 3: Compile TypeScript ────────────────────────────────────────────────
+# ── Step 2: Compile TypeScript ────────────────────────────────────────────────
 Write-Host ""
-Write-Host "[3/4] Compiling TypeScript (npm run compile)..." -ForegroundColor Yellow
+Write-Host "[2/3] Compiling TypeScript (npm run compile)..." -ForegroundColor Yellow
 npm run compile
 if ($LASTEXITCODE -ne 0) {
     Write-Host "ERROR: TypeScript compilation failed! See errors above." -ForegroundColor Red
@@ -49,9 +32,9 @@ if ($LASTEXITCODE -ne 0) {
 }
 Write-Host "    Compilation OK" -ForegroundColor Green
 
-# ── Step 4: Package .vsix ─────────────────────────────────────────────────────
+# ── Step 3: Package .vsix ─────────────────────────────────────────────────────
 Write-Host ""
-Write-Host "[4/4] Packaging extension (.vsix)..." -ForegroundColor Yellow
+Write-Host "[3/3] Packaging extension (.vsix)..." -ForegroundColor Yellow
 
 # Install vsce if not already installed
 $vsceCheck = npx @vscode/vsce --version 2>&1
@@ -83,8 +66,6 @@ if ($vsix) {
     Write-Host "  2. Press Ctrl+Shift+P" -ForegroundColor White
     Write-Host "  3. Type: Extensions: Install from VSIX" -ForegroundColor White
     Write-Host "  4. Select: $($vsix.Name)" -ForegroundColor White
-    Write-Host ""
-    Write-Host "To publish to Marketplace: see PUBLISHING_GUIDE.md" -ForegroundColor Cyan
 } else {
     Write-Host "WARNING: Could not find .vsix file. Packaging may have failed." -ForegroundColor Red
 }

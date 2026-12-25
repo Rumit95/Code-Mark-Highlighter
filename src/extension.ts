@@ -2,118 +2,124 @@
 // Extension entry point — wires everything together.
 
 import * as vscode from "vscode";
-import { SidebarProvider } from "./sidebarProvider";
-import {
-  applyHighlightsToEditor,
-  disposeAllDecorations,
-} from "./decorationManager";
+import * as path from "path";
+import { Highlight } from "./types";
+import { setUpAiAssistants } from "./aiSkill";
+import { SidebarMessage, SidebarProvider } from "./sidebarProvider";
+import { applyHighlightsToEditor, disposeAllDecorations } from "./decorationManager";
+import { forgetPositions, getAnchorUpdates, trackChanges } from "./highlightLocator";
 import {
   getHighlightsForFile,
+  getStorageFilePath,
   loadHighlights,
-  setHighlightsBackgroundVisibility,
   updateHighlight,
+  updateHighlights,
 } from "./storage";
 import {
   highlightCode,
   removeHighlightCmd,
+  removeWithUndo,
   editTagCmd,
   changeColorCmd,
   clearAllHighlightsCmd,
 } from "./commands";
 import { nextHighlight, prevHighlight, jumpToHighlight } from "./highlightNavigator";
+import { storedPathsFor, toStoredPath } from "./workspace";
 
 async function openCodeMarkSettingsMenu(): Promise<void> {
   const action = await vscode.window.showQuickPick([
     "Adjust fuzzy match threshold",
     "Open keyboard shortcuts",
+    "Let AI assistants highlight code",
     "Cancel",
   ], {
     placeHolder: "Code Mark settings",
     title: "Code Mark — Settings",
   });
 
-  if (!action || action === "Cancel") { return; }
-
   if (action === "Adjust fuzzy match threshold") {
     await vscode.commands.executeCommand(
       "workbench.action.openSettings",
       "@ext:KSHYKR.code-mark-highlighter codemark.fuzzyMatchThreshold"
     );
-    return;
-  }
-
-  if (action === "Open keyboard shortcuts") {
+  } else if (action === "Open keyboard shortcuts") {
     await vscode.commands.executeCommand("workbench.action.openGlobalKeybindings");
+  } else if (action === "Let AI assistants highlight code") {
+    await vscode.commands.executeCommand("codemark.setUpAiAssistants");
   }
-}
-
-let sidebar: SidebarProvider;
-
-function getWorkspaceRelativePath(uri: vscode.Uri): string {
-  const folders = vscode.workspace.workspaceFolders;
-  if (folders && folders.length > 0) {
-    return vscode.workspace.asRelativePath(uri, false);
-  }
-  return uri.fsPath;
-}
-
-function getFuzzyThreshold(): number {
-  return vscode.workspace
-    .getConfiguration("codemark")
-    .get<number>("fuzzyMatchThreshold", 0.75);
 }
 
 export function activate(context: vscode.ExtensionContext): void {
+  const applyForEditor = (editor: vscode.TextEditor): void =>
+    applyHighlightsToEditor(editor, getHighlightsForFile(context, editor.document.uri));
+
+  const applyToVisibleEditors = (): void =>
+    vscode.window.visibleTextEditors.forEach(applyForEditor);
+
+  // The context menu only offers actions on highlights where there are some
+  const updateMenu = (): void => {
+    const uri = vscode.window.activeTextEditor?.document.uri;
+    void vscode.commands.executeCommand(
+      "setContext",
+      "codemark.fileHasHighlights",
+      !!uri && getHighlightsForFile(context, uri).length > 0
+    );
+  };
+
+  const refresh = (): void => {
+    applyToVisibleEditors();
+    updateMenu();
+    sidebar.refresh();
+  };
+
   // ── Sidebar Provider ──────────────────────────────────────────────────────
-  sidebar = new SidebarProvider(
-    context.extensionUri,
-    context,
-    async (action: string, data: unknown) => {
-      const d = data as Record<string, string>;
-      switch (action) {
-        case "toggleBackground":
-          await vscode.commands.executeCommand("codemark.toggleHighlightBackground");
-          break;
-        case "jumpTo":
-          await jumpToHighlight(
-            d.filePath,
-            d.snippet,
-            d.hash,
-            getFuzzyThreshold(),
-            d.contextBefore,
-            d.contextAfter
-          );
-          break;
-        case "editTag":
-          await editTagCmd(context, sidebar, d.id);
-          break;
-        case "changeColor":
-          await changeColorCmd(context, sidebar, d.id);
-          break;
-        case "setBackgroundVisible": {
-          const highlight = loadHighlights(context).find((item) => item.id === d.id);
-          if (!highlight) { break; }
-          updateHighlight(context, highlight.id, {
-            backgroundVisible: d.backgroundVisible === "true",
-          });
-          refreshHighlightDisplay(context, highlight.filePath);
-          break;
-        }
-        case "setOpacity": {
-          const highlight = loadHighlights(context).find((item) => item.id === d.id);
-          const opacity = Number(d.opacity);
-          if (!highlight || !Number.isFinite(opacity)) { break; }
-          updateHighlight(context, highlight.id, {
-            opacity: Math.max(0, Math.min(1, opacity)),
-          });
-          refreshHighlightDisplay(context, highlight.filePath);
-          break;
-        }
-        case "refresh":
-          refreshActiveEditor(context);
-          break;
+  const onSidebarAction = async (msg: SidebarMessage): Promise<void> => {
+    switch (msg.command) {
+      case "toggleBackground":
+        await vscode.commands.executeCommand("codemark.toggleHighlightBackground");
+        return;
+      case "openSettings":
+        await openCodeMarkSettingsMenu();
+        return;
+    }
+
+    const highlight = loadHighlights(context).find((h) => h.id === msg.id);
+    if (!highlight) { return; }
+    switch (msg.command) {
+      case "jumpTo":
+        await jumpToHighlight(highlight);
+        break;
+      case "editTag":
+        await editTagCmd(context, refresh, highlight.id);
+        break;
+      case "changeColor":
+        await changeColorCmd(context, refresh, highlight.id);
+        break;
+      case "delete":
+        removeWithUndo(context, refresh, highlight);
+        break;
+      case "setBackgroundVisible":
+        updateHighlight(context, highlight.id, {
+          backgroundVisible: msg.backgroundVisible === "true",
+        });
+        refresh();
+        break;
+      case "setOpacity": {
+        const opacity = Number(msg.opacity);
+        if (!Number.isFinite(opacity)) { break; }
+        updateHighlight(context, highlight.id, {
+          opacity: Math.max(0, Math.min(1, opacity)),
+        });
+        refresh();
+        break;
       }
     }
+  };
+
+  const sidebar = new SidebarProvider(
+    context.extensionUri,
+    context,
+    (msg) => void onSidebarAction(msg)
   );
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider(
@@ -124,158 +130,152 @@ export function activate(context: vscode.ExtensionContext): void {
   );
 
   // ── Commands ──────────────────────────────────────────────────────────────
-  context.subscriptions.push(
-    vscode.commands.registerCommand("codemark.highlightCode", () =>
-      highlightCode(context, sidebar)
-    ),
+  const toggleBackgrounds = (): void => {
+    const highlights = loadHighlights(context);
+    const visible = highlights.some((h) => h.backgroundVisible === false);
+    // Only touch entries that change, to keep diffs of a shared file small.
+    const patches = new Map<string, Partial<Highlight>>(highlights
+      .filter((h) => (h.backgroundVisible !== false) !== visible)
+      .map((h) => [h.id, { backgroundVisible: visible }]));
+    if (!updateHighlights(context, patches)) { return; }
+    refresh();
+    vscode.window.setStatusBarMessage(
+      `Code Mark: Highlight backgrounds ${visible ? "shown" : "hidden"}.`,
+      2500
+    );
+  };
 
-    vscode.commands.registerCommand("codemark.removeHighlight", () =>
-      removeHighlightCmd(context, sidebar)
-    ),
-
-    vscode.commands.registerCommand("codemark.editTag", () =>
-      editTagCmd(context, sidebar)
-    ),
-
-    vscode.commands.registerCommand("codemark.changeColor", () =>
-      changeColorCmd(context, sidebar)
-    ),
-
-    vscode.commands.registerCommand("codemark.toggleHighlightBackground", async () => {
-      const highlights = loadHighlights(context);
-      const allVisible = highlights.length === 0 || highlights.every(
-        (highlight) => highlight.backgroundVisible !== false
-      );
-      const visible = !allVisible;
-      setHighlightsBackgroundVisibility(context, visible);
-      for (const editor of vscode.window.visibleTextEditors) {
-        applyForEditor(editor, context);
-      }
-      sidebar.refresh();
-      vscode.window.setStatusBarMessage(
-        `Code Mark: Highlight backgrounds ${visible ? "shown" : "hidden"}.`,
-        2500
-      );
-    }),
-
-    vscode.commands.registerCommand("codemark.showPanel", () => {
+  const commands: Record<string, () => unknown> = {
+    highlightCode: () => highlightCode(context, refresh),
+    removeHighlight: () => removeHighlightCmd(context, refresh),
+    editTag: () => editTagCmd(context, refresh),
+    changeColor: () => changeColorCmd(context, refresh),
+    clearAllHighlights: () => clearAllHighlightsCmd(context, refresh),
+    toggleHighlightBackground: toggleBackgrounds,
+    nextHighlight: () => nextHighlight(context),
+    prevHighlight: () => prevHighlight(context),
+    openSidebarSettings: openCodeMarkSettingsMenu,
+    setUpAiAssistants: () => setUpAiAssistants(context),
+    showPanel: () => {
       sidebar.reveal();
-      vscode.commands.executeCommand("codemark.highlightsPanel.focus");
-    }),
-
-    vscode.commands.registerCommand("codemark.nextHighlight", () =>
-      nextHighlight(context)
-    ),
-
-    vscode.commands.registerCommand("codemark.prevHighlight", () =>
-      prevHighlight(context)
-    ),
-
-    vscode.commands.registerCommand("codemark.clearAllHighlights", () =>
-      clearAllHighlightsCmd(context, sidebar)
-    ),
-
-    vscode.commands.registerCommand("codemark.openSidebarSettings", () =>
-      openCodeMarkSettingsMenu()
-    )
-  );
+      return vscode.commands.executeCommand("codemark.highlightsPanel.focus");
+    },
+  };
+  for (const [name, run] of Object.entries(commands)) {
+    context.subscriptions.push(vscode.commands.registerCommand(`codemark.${name}`, run));
+  }
 
   // ── Editor Event Listeners ────────────────────────────────────────────────
 
-  // Reapply when switching editors
-  context.subscriptions.push(
-    vscode.window.onDidChangeActiveTextEditor((editor) => {
-      if (editor) {
-        applyForEditor(editor, context);
-      }
-    })
-  );
+  // Debounced reapply on text changes, separately for each document
+  const pending = new Map<vscode.TextDocument, NodeJS.Timeout>();
+  const reapplySoon = (document: vscode.TextDocument): void => {
+    clearTimeout(pending.get(document));
+    pending.set(document, setTimeout(() => {
+      pending.delete(document);
+      if (getHighlightsForFile(context, document.uri).length === 0) { return; }
+      vscode.window.visibleTextEditors
+        .filter((editor) => editor.document === document)
+        .forEach(applyForEditor);
+      void sidebar.refreshLocations();
+    }, 400));
+  };
 
-  // Reapply when a document is opened
   context.subscriptions.push(
-    vscode.workspace.onDidOpenTextDocument((doc) => {
-      const editor = vscode.window.visibleTextEditors.find(
-        (e) => e.document === doc
-      );
-      if (editor) {
-        applyForEditor(editor, context);
-      }
-    })
-  );
+    vscode.window.onDidChangeVisibleTextEditors((editors) => editors.forEach(applyForEditor)),
 
-  // Debounced reapply on text changes (handles edits above highlights)
-  let debounceTimer: NodeJS.Timeout | undefined;
-  context.subscriptions.push(
+    vscode.window.onDidChangeActiveTextEditor(updateMenu),
+
     vscode.workspace.onDidChangeTextDocument((event) => {
-      const editor = vscode.window.visibleTextEditors.find(
-        (e) => e.document === event.document
-      );
-      if (!editor) { return; }
-
-      if (debounceTimer) { clearTimeout(debounceTimer); }
-      debounceTimer = setTimeout(() => {
-        applyForEditor(editor, context);
-      }, 400);
-    })
-  );
-
-  // Refresh decorations on save (positions may have shifted)
-  context.subscriptions.push(
-    vscode.workspace.onDidSaveTextDocument((doc) => {
-      const editor = vscode.window.visibleTextEditors.find(
-        (e) => e.document === doc
-      );
-      if (editor) {
-        applyForEditor(editor, context);
-        sidebar.refresh();
+      trackChanges(event);
+      if (vscode.window.visibleTextEditors.some((e) => e.document === event.document)) {
+        reapplySoon(event.document);
       }
-    })
-  );
+    }),
 
-  context.subscriptions.push(
+    // Store the current version of edited code, so it is still found after a restart
+    vscode.workspace.onDidSaveTextDocument((document) => {
+      const highlights = getHighlightsForFile(context, document.uri);
+      if (highlights.length === 0) { return; }
+      updateHighlights(context, getAnchorUpdates(document, highlights), true);
+      refresh();
+    }),
+
+    vscode.workspace.onDidCloseTextDocument((document) => {
+      clearTimeout(pending.get(document));
+      pending.delete(document);
+      forgetPositions(document);
+    }),
+
+    vscode.workspace.onDidRenameFiles((event) => {
+      if (followRenames(context, event.files)) { refresh(); }
+    }),
+
     vscode.workspace.onDidChangeConfiguration((event) => {
-      if (!event.affectsConfiguration("codemark.highlightOpacity")) { return; }
+      if (!event.affectsConfiguration("codemark")) { return; }
+      if (event.affectsConfiguration("codemark.storageFile")) { watchStorageFile(); }
+      forgetPositions();
       disposeAllDecorations();
-      for (const editor of vscode.window.visibleTextEditors) {
-        applyForEditor(editor, context);
-      }
-    })
+      refresh();
+    }),
+
+    vscode.workspace.onDidChangeWorkspaceFolders(() => {
+      watchStorageFile();
+      refresh();
+    }),
+
+    { dispose: () => pending.forEach((timer) => clearTimeout(timer)) }
   );
 
-  // Apply highlights to all currently visible editors on startup
-  for (const editor of vscode.window.visibleTextEditors) {
-    applyForEditor(editor, context);
-  }
+  // ── Storage File ──────────────────────────────────────────────────────────
 
-  console.log("Code Mark Highlighter extension activated ✓");
+  // Pick up changes made by others: git pull, manual edits, another window
+  let watcher: vscode.Disposable | undefined;
+  const watchStorageFile = (): void => {
+    watcher?.dispose();
+    watcher = undefined;
+    const filePath = getStorageFilePath();
+    if (!filePath) { return; }
+    const fileWatcher = vscode.workspace.createFileSystemWatcher(
+      new vscode.RelativePattern(vscode.Uri.file(path.dirname(filePath)), path.basename(filePath))
+    );
+    let known = loadHighlights(context);
+    const reload = (): void => {
+      const current = loadHighlights(context);
+      if (current !== known) {
+        known = current;
+        refresh();
+      }
+    };
+    fileWatcher.onDidChange(reload);
+    fileWatcher.onDidCreate(reload);
+    fileWatcher.onDidDelete(reload);
+    watcher = fileWatcher;
+  };
+  context.subscriptions.push({ dispose: () => watcher?.dispose() });
+  watchStorageFile();
+
+  applyToVisibleEditors();
+  updateMenu();
 }
 
-function applyForEditor(
-  editor: vscode.TextEditor,
-  context: vscode.ExtensionContext
-): void {
-  const filePath = getWorkspaceRelativePath(editor.document.uri);
-  const highlights = getHighlightsForFile(context, filePath);
-  applyHighlightsToEditor(editor, highlights, getFuzzyThreshold());
-}
-
-function refreshActiveEditor(context: vscode.ExtensionContext): void {
-  const editor = vscode.window.activeTextEditor;
-  if (editor) {
-    applyForEditor(editor, context);
-  }
-}
-
-function refreshHighlightDisplay(
+/** Point highlights at the new location of renamed or moved files and folders. */
+function followRenames(
   context: vscode.ExtensionContext,
-  filePath: string
-): void {
-  for (const editor of vscode.window.visibleTextEditors) {
-    if (getWorkspaceRelativePath(editor.document.uri) === filePath) {
-      applyForEditor(editor, context);
+  files: readonly { oldUri: vscode.Uri; newUri: vscode.Uri }[]
+): boolean {
+  const patches = new Map<string, Partial<Highlight>>();
+  for (const { oldUri, newUri } of files) {
+    const oldPaths = storedPathsFor(oldUri);
+    const newPath = toStoredPath(newUri);
+    for (const h of loadHighlights(context)) {
+      const oldPath = oldPaths.find((p) => h.filePath === p || h.filePath.startsWith(`${p}/`));
+      if (oldPath !== undefined) {
+        patches.set(h.id, { filePath: newPath + h.filePath.slice(oldPath.length) });
+      }
     }
   }
-  sidebar.refresh();
+  return patches.size > 0 && updateHighlights(context, patches);
 }
 
 export function deactivate(): void {

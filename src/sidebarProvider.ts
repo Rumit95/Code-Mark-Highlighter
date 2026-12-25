@@ -2,17 +2,27 @@
 // Sidebar webview panel — shows all highlights with filter, navigation and CRUD actions.
 
 import * as vscode from "vscode";
-import { Highlight } from "./types";
-import { loadHighlights, removeHighlight } from "./storage";
+import { loadHighlights } from "./storage";
+import { getLocations } from "./highlightStatus";
+import { getDefaultOpacity } from "./workspace";
+
+/** Message sent by the webview; also what the extension receives as an action. */
+export interface SidebarMessage {
+  command: string;
+  id?: string;
+  backgroundVisible?: string;
+  opacity?: string;
+}
 
 export class SidebarProvider implements vscode.WebviewViewProvider {
   public static readonly VIEW_ID = "codemark.highlightsPanel";
   private _view?: vscode.WebviewView;
+  private _locationRequest = 0;
 
   constructor(
     private readonly _extensionUri: vscode.Uri,
     private readonly _context: vscode.ExtensionContext,
-    private readonly _onAction: (action: string, data: unknown) => void
+    private readonly _onAction: (message: SidebarMessage) => void
   ) {}
 
   resolveWebviewView(
@@ -43,10 +53,18 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
         : highlights.every((h) => h.backgroundVisible === false)
           ? "off"
           : "mixed",
-      defaultOpacity: vscode.workspace
-        .getConfiguration("codemark")
-        .get<number>("highlightOpacity", 0.28),
+      defaultOpacity: getDefaultOpacity(),
     });
+    void this.refreshLocations();
+  }
+
+  /** Update line numbers and "missing" badges, leaving the rest of the list as it is. */
+  public async refreshLocations(): Promise<void> {
+    if (!this._view) { return; }
+    const request = ++this._locationRequest;
+    const locations = await getLocations(loadHighlights(this._context));
+    if (request !== this._locationRequest) { return; }
+    void this._view.webview.postMessage({ type: "locations", locations });
   }
 
   public reveal(): void {
@@ -55,55 +73,11 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
 
   private _setMessageListener(webview: vscode.Webview): void {
     webview.onDidReceiveMessage(
-      async (msg: { command: string; id?: string; filePath?: string; snippet?: string; hash?: string; contextBefore?: string; contextAfter?: string; backgroundVisible?: string; opacity?: string }) => {
-        switch (msg.command) {
-          case "jumpTo":
-            this._onAction("jumpTo", {
-              filePath: msg.filePath,
-              snippet: msg.snippet,
-              hash: msg.hash,
-              contextBefore: msg.contextBefore,
-              contextAfter: msg.contextAfter,
-            });
-            break;
-          case "delete":
-            if (msg.id) {
-              removeHighlight(this._context, msg.id);
-              this.refresh();
-              this._onAction("refresh", {});
-            }
-            break;
-          case "editTag":
-            this._onAction("editTag", { id: msg.id });
-            break;
-          case "changeColor":
-            this._onAction("changeColor", { id: msg.id });
-            break;
-          case "toggleBackground":
-            this._onAction("toggleBackground", {});
-            break;
-          case "openSettings":
-            void vscode.commands.executeCommand("codemark.openSidebarSettings");
-            break;
-          case "setBackgroundVisible":
-            if (msg.id && msg.backgroundVisible !== undefined) {
-              this._onAction("setBackgroundVisible", {
-                id: msg.id,
-                backgroundVisible: msg.backgroundVisible,
-              });
-            }
-            break;
-          case "setOpacity":
-            if (msg.id && msg.opacity !== undefined) {
-              this._onAction("setOpacity", {
-                id: msg.id,
-                opacity: msg.opacity,
-              });
-            }
-            break;
-          case "ready":
-            this.refresh();
-            break;
+      (msg: SidebarMessage) => {
+        if (msg.command === "ready") {
+          this.refresh();
+        } else {
+          this._onAction(msg);
         }
       },
       undefined,
@@ -122,6 +96,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
   <title>Code Mark Highlighter</title>
   <style nonce="${nonce}">
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    [hidden] { display: none !important; }
 
     :root {
       --dm-bg: var(--vscode-sideBar-background, #1e1e2e);
@@ -131,10 +106,6 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
       --dm-input-bg: var(--vscode-input-background, #181825);
       --dm-hover: var(--vscode-list-hoverBackground, #2a2a3c);
       --dm-accent: var(--vscode-focusBorder, #89b4fa);
-      --dm-btn: var(--vscode-button-background, #89b4fa);
-      --dm-btn-fg: var(--vscode-button-foreground, #1e1e2e);
-      --dm-danger: #f38ba8;
-      --dm-radius: 8px;
       --dm-font: var(--vscode-font-family, 'Segoe UI', system-ui, sans-serif);
       --dm-mono: var(--vscode-editor-font-family, 'Cascadia Code', 'Fira Code', monospace);
     }
@@ -144,230 +115,195 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
       font-size: 13px;
       color: var(--dm-fg);
       background: var(--dm-bg);
-      overflow-x: hidden;
+      overflow: hidden;
       height: 100vh;
       display: flex;
       flex-direction: column;
     }
+    button { font: inherit; color: inherit; cursor: pointer; }
+    :focus-visible { outline: 1px solid var(--dm-accent); outline-offset: -1px; }
 
     /* ── Header ── */
     .header {
       display: flex;
       align-items: center;
-      gap: 8px;
-      padding: 12px 12px 8px;
-      border-bottom: 1px solid var(--dm-border);
+      gap: 4px;
+      padding: 8px 8px 6px 12px;
       flex-shrink: 0;
     }
-    .header-logo {
-      font-size: 16px;
-    }
     .header-title {
-      font-weight: 700;
-      font-size: 13px;
-      letter-spacing: 0.5px;
-      margin-right: auto;
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
     .header-count {
       font-size: 11px;
       color: var(--dm-muted);
-      background: var(--dm-input-bg);
-      border-radius: 10px;
-      padding: 2px 7px;
+      margin: 0 auto 0 4px;
     }
-    .header-toggle {
+
+    .icon-btn {
       flex-shrink: 0;
-      padding: 3px 6px;
-      border: 1px solid var(--dm-border);
-      border-radius: 4px;
-      background: transparent;
-      color: var(--dm-fg);
-      font: inherit;
-      font-size: 10px;
-      cursor: pointer;
-    }
-    .header-toggle:hover, .header-toggle:focus-visible {
-      border-color: var(--dm-accent);
-      outline: none;
-    }
-    .header-settings {
-      flex-shrink: 0;
-      width: 28px;
-      height: 28px;
-      border: 1px solid var(--dm-border);
-      border-radius: 6px;
-      background: transparent;
-      color: var(--dm-fg);
-      font-size: 14px;
-      cursor: pointer;
+      width: 24px;
+      height: 24px;
       display: inline-flex;
       align-items: center;
       justify-content: center;
+      border: none;
+      border-radius: 4px;
+      background: transparent;
     }
-    .header-settings:hover, .header-settings:focus-visible {
-      border-color: var(--dm-accent);
-      outline: none;
-      background: var(--dm-hover);
+    .icon-btn:hover { background: var(--vscode-toolbar-hoverBackground, rgba(128, 128, 128, 0.25)); }
+    .icon-btn.off { color: var(--dm-muted); }
+    .icon-btn.mixed { opacity: 0.6; }
+    .icon-btn svg {
+      width: 16px;
+      height: 16px;
+      fill: none;
+      stroke: currentColor;
+      stroke-width: 1.2;
+      stroke-linecap: round;
+      stroke-linejoin: round;
     }
 
     /* ── Filter Bar ── */
     .filter-bar {
-      padding: 8px 12px;
+      padding: 0 8px 8px;
       display: flex;
       gap: 6px;
       flex-shrink: 0;
       border-bottom: 1px solid var(--dm-border);
     }
-    .filter-bar input {
-      flex: 1;
+    .filter-bar input, .filter-bar select {
+      min-width: 0;
       background: var(--dm-input-bg);
       border: 1px solid var(--dm-border);
-      border-radius: 6px;
+      border-radius: 4px;
       color: var(--dm-fg);
       font-family: var(--dm-font);
       font-size: 12px;
-      padding: 5px 8px;
-      outline: none;
-      transition: border-color 0.15s;
+      padding: 4px 6px;
     }
-    .filter-bar input:focus {
-      border-color: var(--dm-accent);
-    }
-    .filter-bar select {
-      background: var(--dm-input-bg);
-      border: 1px solid var(--dm-border);
-      border-radius: 6px;
-      color: var(--dm-fg);
-      font-family: var(--dm-font);
-      font-size: 12px;
-      padding: 5px 6px;
-      outline: none;
-      cursor: pointer;
-    }
+    .filter-bar input { flex: 1 1 60%; }
+    .filter-bar select { flex: 0 1 auto; max-width: 40%; text-overflow: ellipsis; cursor: pointer; }
 
     /* ── List ── */
     .list {
       flex: 1;
       overflow-y: auto;
-      padding: 6px 0;
+      padding-bottom: 8px;
     }
-    .list::-webkit-scrollbar { width: 4px; }
-    .list::-webkit-scrollbar-track { background: transparent; }
-    .list::-webkit-scrollbar-thumb { background: var(--dm-border); border-radius: 4px; }
+    .group {
+      position: sticky;
+      top: 0;
+      z-index: 2;
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+      padding: 8px 12px 4px;
+      background: var(--dm-bg);
+      font-size: 12px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .group-file { overflow: hidden; text-overflow: ellipsis; }
+    .group-folder {
+      flex: 1 1 0;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      font-size: 11px;
+      font-weight: 400;
+      color: var(--dm-muted);
+    }
+    .group-count { font-size: 11px; font-weight: 400; color: var(--dm-muted); }
 
     /* ── Highlight Card ── */
     .card {
-      display: flex;
-      flex-direction: column;
-      gap: 4px;
-      margin: 3px 8px;
-      padding: 8px 10px 8px 12px;
+      position: relative;
+      margin: 0 8px 4px;
       background: var(--dm-input-bg);
       border: 1px solid var(--dm-border);
-      border-radius: var(--dm-radius);
       border-left-width: 3px;
-      cursor: pointer;
-      transition: background 0.12s, transform 0.1s;
-      position: relative;
-      animation: fadeIn 0.2s ease;
+      border-radius: 4px;
+      overflow: hidden;
     }
-    .card:hover {
-      background: var(--dm-hover);
-      transform: translateX(1px);
+    .card:hover, .card:focus-within { background: var(--dm-hover); }
+    .card-main {
+      display: block;
+      width: 100%;
+      padding: 5px 8px 6px;
+      border: none;
+      background: transparent;
+      text-align: left;
     }
-
-    @keyframes fadeIn {
-      from { opacity: 0; transform: translateY(4px); }
-      to   { opacity: 1; transform: translateY(0); }
-    }
-
     .card-top {
       display: flex;
       align-items: center;
       gap: 6px;
-    }
-    .card-color-dot {
-      width: 8px;
-      height: 8px;
-      border-radius: 50%;
-      flex-shrink: 0;
+      height: 18px;
     }
     .card-tag {
-      font-size: 10px;
-      font-weight: 700;
-      letter-spacing: 0.6px;
-      text-transform: uppercase;
-      padding: 1px 6px;
-      border-radius: 4px;
-      opacity: 0.9;
-      flex-shrink: 0;
-    }
-    .card-file {
-      font-size: 10px;
-      color: var(--dm-muted);
-      margin-left: auto;
+      min-width: 0;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
-      max-width: 120px;
+      font-size: 11px;
+      font-weight: 600;
+      padding: 0 6px;
+      border-radius: 3px;
     }
-
-    .card-snippet {
-      font-family: var(--dm-mono);
-      font-size: 10.5px;
+    .card-line {
+      flex-shrink: 0;
+      margin-left: auto;
+      font-size: 11px;
       color: var(--dm-muted);
+    }
+    .card-status {
+      display: block;
+      margin-top: 2px;
+      font-size: 11px;
+      color: var(--vscode-editorWarning-foreground, #cca700);
+    }
+    .card-snippet {
+      display: block;
+      margin-top: 3px;
+      font-family: var(--dm-mono);
+      font-size: 11px;
+      line-height: 15px;
+      color: var(--dm-muted);
+    }
+    .card-snippet span {
+      display: block;
       white-space: pre;
       overflow: hidden;
       text-overflow: ellipsis;
-      line-clamp: 2;
-      -webkit-line-clamp: 2;
-      display: -webkit-box;
-      -webkit-box-orient: vertical;
-      background: var(--dm-bg);
-      padding: 4px 6px;
-      border-radius: 4px;
-      border: 1px solid var(--dm-border);
-      max-height: 40px;
     }
 
+    /* Shown on hover and keyboard focus; always reachable with Tab. */
     .card-actions {
+      position: absolute;
+      top: 2px;
+      right: 2px;
       display: flex;
-      flex-wrap: wrap;
-      gap: 6px;
-      margin-top: 2px;
-    }
-
-    .btn {
-      min-height: 30px;
-      font-size: 12px;
-      font-family: var(--dm-font);
-      padding: 4px 9px;
       border-radius: 4px;
-      border: 1px solid var(--dm-border);
-      background: var(--dm-hover);
-      color: var(--dm-fg);
-      cursor: pointer;
-      transition: background 0.12s, border-color 0.12s;
+      background: var(--dm-input-bg);
+      opacity: 0;
+      pointer-events: none;
     }
-    .btn:hover { background: var(--dm-accent); color: var(--dm-btn-fg); border-color: var(--dm-accent); }
-    .btn-danger:hover { background: var(--dm-danger); color: #fff; border-color: var(--dm-danger); }
-    .btn-jump { font-weight: 600; }
-    .btn-delete { min-width: 32px; font-size: 15px; }
+    .card:hover .card-actions, .card:focus-within .card-actions { opacity: 1; pointer-events: auto; }
+    @media (hover: none) {
+      .card-actions { opacity: 1; pointer-events: auto; }
+    }
+    .btn-delete:hover { color: var(--vscode-errorForeground, #f38ba8); }
 
-    .card-display-controls {
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-      padding-top: 2px;
-    }
-    .card-background-toggle {
-      align-self: flex-start;
-    }
     .opacity-control {
       display: grid;
       grid-template-columns: auto minmax(40px, 1fr) 34px;
       align-items: center;
       gap: 7px;
+      padding: 0 8px 6px;
       color: var(--dm-muted);
       font-size: 11px;
     }
@@ -388,63 +324,32 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
       display: flex;
       flex-direction: column;
       align-items: center;
-      justify-content: center;
-      gap: 10px;
+      gap: 8px;
       padding: 40px 20px;
       color: var(--dm-muted);
       text-align: center;
     }
-    .empty-icon { font-size: 40px; opacity: 0.5; }
-    .empty-title { font-size: 13px; font-weight: 600; }
-    .empty-sub { font-size: 11px; line-height: 1.5; }
-
-    /* ── Stats Bar ── */
-    .stats-bar {
-      display: flex;
-      padding: 6px 12px;
-      gap: 8px;
-      font-size: 10px;
-      color: var(--dm-muted);
-      border-top: 1px solid var(--dm-border);
-      flex-shrink: 0;
-    }
-    .stats-bar span { display: flex; align-items: center; gap: 3px; }
+    .empty-title { font-weight: 600; }
+    .empty-sub { font-size: 12px; line-height: 1.5; }
   </style>
 </head>
 <body>
 
-  <!-- Header -->
   <div class="header">
-    <span class="header-logo">🔖</span>
     <span class="header-title">Code Mark</span>
-    <button class="header-toggle" id="background-toggle" type="button" aria-pressed="true" title="Hide highlight backgrounds">BG On</button>
-    <span class="header-count" id="count">0</span>
-    <button class="header-settings" id="settings-button" type="button" title="Code Mark settings" aria-label="Open Code Mark settings">⚙️</button>
+    <span class="header-count" id="count"></span>
+    <button class="icon-btn" id="background-toggle" type="button"></button>
+    <button class="icon-btn" id="settings-button" type="button" title="Code Mark settings" aria-label="Code Mark settings"></button>
   </div>
 
-  <!-- Filter Bar -->
   <div class="filter-bar">
-    <input id="search" type="text" placeholder="Search tags, code…" />
-    <select id="filter-tag">
+    <input id="search" type="text" placeholder="Search tags, code, files…" aria-label="Search highlights" />
+    <select id="filter-tag" aria-label="Filter by tag">
       <option value="">All tags</option>
     </select>
   </div>
 
-  <!-- Highlight List -->
-  <div class="list" id="list">
-    <div class="empty">
-      <div class="empty-icon">✨</div>
-      <div class="empty-title">No highlights yet</div>
-      <div class="empty-sub">Select code → right-click<br>→ <strong>Code Mark: Highlight Code</strong></div>
-    </div>
-  </div>
-
-  <!-- Stats Bar -->
-  <div class="stats-bar" id="stats-bar" style="display:none">
-    <span id="stat-total">0 highlights</span>
-    <span>·</span>
-    <span id="stat-files">0 files</span>
-  </div>
+  <div class="list" id="list"></div>
 
   <script nonce="${nonce}">
     const vscode = acquireVsCodeApi();
@@ -452,21 +357,30 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
     let searchQuery = '';
     let filterTag = '';
     let defaultOpacity = 0.28;
+    // Where each highlight was found, by id: { status, line, offset }
+    let locations = {};
+    let shownOrder = '';
+    const openOpacity = new Set();
+
+    const svg = (body) => '<svg viewBox="0 0 16 16" aria-hidden="true">' + body + '</svg>';
+    const ICONS = {
+      eye: svg('<path d="M1.5 8S4 3.5 8 3.5 14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8Z"/><circle cx="8" cy="8" r="2"/>'),
+      eyeOff: svg('<path d="M1.5 8S4 3.5 8 3.5 14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8Z"/><circle cx="8" cy="8" r="2"/><path d="M2.5 13.5l11-11"/>'),
+      settings: svg('<path d="M2 4.5h7M13 4.5h1M2 11.5h1M7 11.5h7"/><circle cx="11" cy="4.5" r="2"/><circle cx="5" cy="11.5" r="2"/>'),
+      tag: svg('<path d="M2 2.5h5.5l6.5 6.5-5 5L2.5 7.5Z"/><circle cx="5" cy="5.3" r="0.7"/>'),
+      color: svg('<path d="M8 2C6 5 4 7 4 9.8a4 4 0 0 0 8 0C12 7 10 5 8 2Z"/>'),
+      opacity: svg('<circle cx="8" cy="8" r="5.5"/><path d="M8 2.5a5.5 5.5 0 0 1 0 11Z" fill="currentColor"/>'),
+      trash: svg('<path d="M3 4.5h10M6.5 4.5v-2h3v2M4.5 4.5l.5 9h6l.5-9M7 7v4M9 7v4"/>'),
+    };
 
     const listEl = document.getElementById('list');
     const countEl = document.getElementById('count');
-    const statsBar = document.getElementById('stats-bar');
-    const statTotal = document.getElementById('stat-total');
-    const statFiles = document.getElementById('stat-files');
     const filterTagEl = document.getElementById('filter-tag');
     const searchEl = document.getElementById('search');
     const backgroundToggleEl = document.getElementById('background-toggle');
     const settingsButtonEl = document.getElementById('settings-button');
+    settingsButtonEl.innerHTML = ICONS.settings;
 
-    // Notify extension we're ready
-    vscode.postMessage({ command: 'ready' });
-
-    // Receive updates from extension
     window.addEventListener('message', (event) => {
       const msg = event.data;
       if (msg.type === 'update') {
@@ -475,31 +389,44 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
         updateBackgroundToggle(msg.backgroundsState);
         rebuildTagFilter();
         render();
+      } else if (msg.type === 'locations') {
+        locations = msg.locations || {};
+        if (sortedHighlights().map(h => h.id).join() !== shownOrder) {
+          render();
+        } else {
+          showLocations();
+        }
       }
     });
+    vscode.postMessage({ command: 'ready' });
 
-    backgroundToggleEl.addEventListener('click', () => {
-      vscode.postMessage({ command: 'toggleBackground' });
-    });
-    settingsButtonEl.addEventListener('click', () => {
-      vscode.postMessage({ command: 'openSettings' });
-    });
+    backgroundToggleEl.addEventListener('click', () => vscode.postMessage({ command: 'toggleBackground' }));
+    settingsButtonEl.addEventListener('click', () => vscode.postMessage({ command: 'openSettings' }));
 
     function updateBackgroundToggle(state) {
-      backgroundToggleEl.textContent = state === 'mixed' ? 'BG Mixed' : state === 'on' ? 'BG On' : 'BG Off';
-      backgroundToggleEl.title = state === 'on'
+      const title = state === 'on'
         ? 'Hide all highlight backgrounds'
-        : 'Show all highlight backgrounds';
-      backgroundToggleEl.setAttribute('aria-pressed', String(state === 'on'));
+        : state === 'mixed'
+          ? 'Some highlight backgrounds are hidden. Show all'
+          : 'Show all highlight backgrounds';
+      backgroundToggleEl.innerHTML = state === 'on' ? ICONS.eye : ICONS.eyeOff;
+      backgroundToggleEl.classList.toggle('mixed', state === 'mixed');
+      backgroundToggleEl.classList.toggle('off', state === 'off');
+      backgroundToggleEl.title = title;
+      backgroundToggleEl.setAttribute('aria-label', title);
     }
 
-    // Search / filter
-    searchEl.addEventListener('input', (e) => {
-      searchQuery = e.target.value.toLowerCase();
+    searchEl.addEventListener('input', () => {
+      searchQuery = searchEl.value.trim().toLowerCase();
       render();
     });
-    filterTagEl.addEventListener('change', (e) => {
-      filterTag = e.target.value;
+    searchEl.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape' || !searchEl.value) return;
+      searchEl.value = searchQuery = '';
+      render();
+    });
+    filterTagEl.addEventListener('change', () => {
+      filterTag = filterTagEl.value;
       render();
     });
 
@@ -508,135 +435,161 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
       const current = filterTagEl.value;
       filterTagEl.innerHTML = '<option value="">All tags</option>' +
         tags.map(t => \`<option value="\${esc(t)}" \${t === current ? 'selected' : ''}>\${esc(t)}</option>\`).join('');
+      // The selected tag may no longer exist.
+      filterTag = filterTagEl.value;
     }
 
-    function filteredHighlights() {
-      return allHighlights.filter(h => {
-        if (filterTag && h.tag !== filterTag) return false;
-        if (searchQuery) {
-          const haystack = ((h.tag || '') + ' ' + (h.codeSnippet || '') + ' ' + (h.filePath || '')).toLowerCase();
-          if (!haystack.includes(searchQuery)) return false;
-        }
-        return true;
-      });
+    /** Matching highlights by file, then in the order of the code; missing ones last. */
+    function sortedHighlights() {
+      const position = h => locations[h.id]?.offset ?? Infinity;
+      return allHighlights
+        .filter(h => (!filterTag || h.tag === filterTag) &&
+          ((h.tag || '') + ' ' + h.codeSnippet + ' ' + h.filePath).toLowerCase().includes(searchQuery))
+        .sort((a, b) => {
+          const pa = position(a), pb = position(b);
+          return a.filePath.localeCompare(b.filePath) || (pa === pb ? 0 : pa - pb);
+        });
     }
 
     function render() {
-      const items = filteredHighlights();
-      countEl.textContent = items.length;
+      const items = sortedHighlights();
+      shownOrder = items.map(h => h.id).join();
+      countEl.textContent = items.length === allHighlights.length
+        ? String(items.length)
+        : items.length + ' of ' + allHighlights.length;
 
       if (items.length === 0) {
-        if (allHighlights.length === 0) {
-          listEl.innerHTML = \`<div class="empty">
-            <div class="empty-icon">✨</div>
-            <div class="empty-title">No highlights yet</div>
-            <div class="empty-sub">Select code → right-click<br>→ <strong>Code Mark: Highlight Code</strong></div>
-          </div>\`;
-        } else {
-          listEl.innerHTML = \`<div class="empty">
-            <div class="empty-icon">🔍</div>
-            <div class="empty-title">No results</div>
-            <div class="empty-sub">Try a different search or filter.</div>
-          </div>\`;
-        }
-        statsBar.style.display = 'none';
+        listEl.innerHTML = allHighlights.length === 0
+          ? \`<div class="empty">
+              <div class="empty-title">No highlights yet</div>
+              <div class="empty-sub">Select some code, right-click it and choose <strong>Code Mark: Highlight Code</strong></div>
+            </div>\`
+          : \`<div class="empty">
+              <div class="empty-title">No results</div>
+              <div class="empty-sub">Try a different search or tag.</div>
+            </div>\`;
         return;
       }
 
-      // Sort: by file then by tag
-      const sorted = [...items].sort((a, b) =>
-        a.filePath.localeCompare(b.filePath) || (a.tag || '').localeCompare(b.tag || '')
-      );
+      const focused = document.activeElement;
+      const focusedId = focused?.closest('.card')?.dataset.id;
+      const focusedAction = focused?.dataset.action;
+      const scrollTop = listEl.scrollTop;
 
-      listEl.innerHTML = sorted.map(h => renderCard(h)).join('');
+      const files = new Map();
+      items.forEach(h => files.set(h.filePath, [...(files.get(h.filePath) || []), h]));
+      listEl.innerHTML = [...files].map(([file, group]) => renderGroup(file, group)).join('');
+      listEl.querySelectorAll('.card').forEach(card =>
+        setUpCard(card, items.find(h => h.id === card.dataset.id)));
+      showLocations();
 
-      // Stats
-      const uniqueFiles = new Set(items.map(h => h.filePath)).size;
-      statTotal.textContent = items.length + ' highlight' + (items.length !== 1 ? 's' : '');
-      statFiles.textContent = uniqueFiles + ' file' + (uniqueFiles !== 1 ? 's' : '');
-      statsBar.style.display = 'flex';
+      // Redrawing must not interrupt someone using the list.
+      listEl.scrollTop = scrollTop;
+      if (focusedId && focusedAction) {
+        [...listEl.querySelectorAll('.card')].find(card => card.dataset.id === focusedId)
+          ?.querySelector('[data-action="' + focusedAction + '"]')?.focus({ preventScroll: true });
+      }
+    }
 
-      // Bind card events
-      listEl.querySelectorAll('.card').forEach(card => {
-        const id = card.dataset.id;
-        const h = allHighlights.find(x => x.id === id);
-        if (!h) return;
-
-        card.addEventListener('click', (e) => {
-          if (e.target.closest('.card-actions, .card-display-controls')) return;
-          vscode.postMessage({ command: 'jumpTo', filePath: h.filePath, snippet: h.codeSnippet, hash: h.codeHash, contextBefore: h.contextBefore, contextAfter: h.contextAfter });
-        });
-
-        card.querySelector('.btn-jump')?.addEventListener('click', (e) => {
-          e.stopPropagation();
-          vscode.postMessage({ command: 'jumpTo', filePath: h.filePath, snippet: h.codeSnippet, hash: h.codeHash, contextBefore: h.contextBefore, contextAfter: h.contextAfter });
-        });
-        card.querySelector('.btn-tag')?.addEventListener('click', (e) => {
-          e.stopPropagation();
-          vscode.postMessage({ command: 'editTag', id: h.id });
-        });
-        card.querySelector('.btn-color')?.addEventListener('click', (e) => {
-          e.stopPropagation();
-          vscode.postMessage({ command: 'changeColor', id: h.id });
-        });
-        card.querySelector('.btn-delete')?.addEventListener('click', (e) => {
-          e.stopPropagation();
-          vscode.postMessage({ command: 'delete', id: h.id });
-        });
-        card.querySelector('.card-background-toggle')?.addEventListener('click', (e) => {
-          e.stopPropagation();
-          vscode.postMessage({
-            command: 'setBackgroundVisible',
-            id: h.id,
-            backgroundVisible: String(h.backgroundVisible === false),
-          });
-        });
-        const opacitySlider = card.querySelector('.opacity-slider');
-        const opacityValue = card.querySelector('.opacity-value');
-        opacitySlider?.addEventListener('input', (e) => {
-          opacityValue.textContent = e.target.value + '%';
-        });
-        opacitySlider?.addEventListener('change', (e) => {
-          e.stopPropagation();
-          vscode.postMessage({
-            command: 'setOpacity',
-            id: h.id,
-            opacity: String(Number(e.target.value) / 100),
-          });
-        });
-      });
+    function renderGroup(file, group) {
+      const parts = file.split(/[/\\\\]/);
+      const name = parts.pop();
+      return \`<div class="group" title="\${esc(file)}">
+        <span class="group-file">\${esc(name)}</span>
+        <span class="group-folder">\${esc(parts.join('/'))}</span>
+        <span class="group-count">\${group.length}</span>
+      </div>\` + group.map(renderCard).join('');
     }
 
     function renderCard(h) {
-      const snippet = h.codeSnippet.split('\\n').slice(0, 3).join('\\n').slice(0, 200);
-      const fileName = h.filePath.split(/[/\\\\]/).pop() || h.filePath;
-      const tagColor = h.color;
-      const tagBg = hexToRgba(h.color, 0.18);
       const opacity = Math.round((h.opacity ?? defaultOpacity) * 100);
-      const backgroundVisible = h.backgroundVisible !== false;
+      const visible = h.backgroundVisible !== false;
+      const button = (action, title, icon, extra = '') =>
+        \`<button class="icon-btn btn-\${action} \${extra}" type="button" data-action="\${action}" title="\${title}" aria-label="\${title}">\${icon}</button>\`;
 
-      return \`<div class="card" data-id="\${esc(h.id)}" style="border-left-color:\${esc(h.color)}">
-        <div class="card-top">
-          <span class="card-color-dot" style="background:\${esc(h.color)}"></span>
-          \${h.tag ? \`<span class="card-tag" style="background:\${tagBg};color:\${esc(tagColor)}">\${esc(h.tag)}</span>\` : ''}
-          <span class="card-file" title="\${esc(h.filePath)}">\${esc(fileName)}</span>
-        </div>
-        <div class="card-snippet">\${esc(snippet)}</div>
-        <div class="card-display-controls">
-          <label class="opacity-control">
-            <span>Opacity</span>
-            <input class="opacity-slider" type="range" min="0" max="100" step="1" value="\${opacity}" aria-label="Highlight opacity">
-            <span class="opacity-value">\${opacity}%</span>
-          </label>
-        </div>
+      return \`<div class="card" data-id="\${esc(h.id)}">
+        <button class="card-main" type="button" data-action="jump" title="Go to code">
+          <span class="card-top">
+            <span class="card-tag" title="\${esc(h.tag || '')}" \${h.tag ? '' : 'hidden'}>\${esc(h.tag || '')}</span>
+            <span class="card-line"></span>
+          </span>
+          <span class="card-status" hidden></span>
+          <span class="card-snippet">\${previewLines(h.codeSnippet).map(l => '<span>' + esc(l) + '</span>').join('')}</span>
+        </button>
         <div class="card-actions">
-          <button class="btn btn-jump">↗ Jump</button>
-          <button class="btn btn-tag">🏷 Tag</button>
-          <button class="btn btn-color">🎨 Color</button>
-          <button class="btn card-background-toggle" type="button" aria-pressed="\${backgroundVisible}" title="Toggle this highlight's background">BG \${backgroundVisible ? 'On' : 'Off'}</button>
-          <button class="btn btn-danger btn-delete">🗑</button>
+          \${button('tag', 'Edit tag', ICONS.tag)}
+          \${button('color', 'Change color', ICONS.color)}
+          \${button('opacity', 'Adjust opacity', ICONS.opacity)}
+          \${button('background', visible ? 'Hide background' : 'Show background', visible ? ICONS.eye : ICONS.eyeOff, visible ? '' : 'off')}
+          \${button('delete', 'Remove highlight', ICONS.trash)}
         </div>
+        <label class="opacity-control" \${openOpacity.has(h.id) ? '' : 'hidden'}>
+          <span>Opacity</span>
+          <input class="opacity-slider" data-action="slider" type="range" min="0" max="100" step="1" value="\${opacity}">
+          <span class="opacity-value">\${opacity}%</span>
+        </label>
       </div>\`;
+    }
+
+    function setUpCard(card, h) {
+      // Set from script: the content security policy blocks style attributes.
+      card.style.borderLeftColor = h.color;
+      card.querySelector('.card-tag').style.background = hexToRgba(h.color, 0.35);
+
+      const on = (action, run) =>
+        card.querySelector('[data-action="' + action + '"]').addEventListener('click', run);
+      on('jump', () => vscode.postMessage({ command: 'jumpTo', id: h.id }));
+      on('tag', () => vscode.postMessage({ command: 'editTag', id: h.id }));
+      on('color', () => vscode.postMessage({ command: 'changeColor', id: h.id }));
+      on('delete', () => vscode.postMessage({ command: 'delete', id: h.id }));
+      on('background', () => vscode.postMessage({
+        command: 'setBackgroundVisible',
+        id: h.id,
+        backgroundVisible: String(h.backgroundVisible === false),
+      }));
+
+      const control = card.querySelector('.opacity-control');
+      const slider = card.querySelector('.opacity-slider');
+      on('opacity', () => {
+        control.hidden = !control.hidden;
+        if (control.hidden) {
+          openOpacity.delete(h.id);
+        } else {
+          openOpacity.add(h.id);
+          slider.focus();
+        }
+      });
+      slider.addEventListener('input', () => {
+        card.querySelector('.opacity-value').textContent = slider.value + '%';
+      });
+      slider.addEventListener('change', () => vscode.postMessage({
+        command: 'setOpacity',
+        id: h.id,
+        opacity: String(Number(slider.value) / 100),
+      }));
+    }
+
+    function showLocations() {
+      listEl.querySelectorAll('.card').forEach(card => {
+        const { status, line } = locations[card.dataset.id] || {};
+        card.querySelector('.card-line').textContent = line ? 'Line ' + line : '';
+        const el = card.querySelector('.card-status');
+        el.hidden = status !== 'missing' && status !== 'noFile';
+        el.textContent = status === 'noFile' ? '⚠ File not found' : '⚠ Missing: code not found in file';
+      });
+    }
+
+    /** The first two lines with content, without the indentation they share. */
+    function previewLines(code) {
+      const lines = code.split(/\\r?\\n/).filter(l => l.trim()).slice(0, 2)
+        .map(l => l.replace(/\\t/g, '  ').trimEnd().slice(0, 200));
+      const indent = l => l.length - l.trimStart().length;
+      // A selection often starts mid-line, so the first line may lack its indentation.
+      if (lines.length === 2 && indent(lines[0]) === 0 && indent(lines[1]) > 2) {
+        return [lines[0], '  ' + lines[1].trimStart()];
+      }
+      const shared = Math.min(...lines.map(indent));
+      return lines.map(l => l.slice(shared));
     }
 
     function esc(str) {
@@ -650,9 +603,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
 
     function hexToRgba(hex, alpha) {
       const clean = hex.replace('#', '');
-      const r = parseInt(clean.substring(0, 2), 16);
-      const g = parseInt(clean.substring(2, 4), 16);
-      const b = parseInt(clean.substring(4, 6), 16);
+      const [r, g, b] = [0, 2, 4].map(i => parseInt(clean.substring(i, i + 2), 16));
       return \`rgba(\${r},\${g},\${b},\${alpha})\`;
     }
   </script>

@@ -2,7 +2,7 @@
   "name": "code-mark-highlighter",
   "displayName": "Code Mark Highlighter",
   "description": "Highlight code blocks with custom colors and tags. Highlights persist based on code content — not line numbers — and survive edits and restarts.",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "publisher": "KSHYKR",
   "license": "MIT",
   "repository": {
@@ -33,53 +33,52 @@
     "commands": [
       {
         "command": "codemark.highlightCode",
-        "title": "Code Mark: Highlight Code",
-        "category": "Code Mark"
+        "title": "Code Mark: Highlight Code"
       },
       {
         "command": "codemark.removeHighlight",
-        "title": "Code Mark: Remove Highlight",
-        "category": "Code Mark"
+        "title": "Code Mark: Remove Highlight"
       },
       {
         "command": "codemark.editTag",
-        "title": "Code Mark: Edit Highlight Tag",
-        "category": "Code Mark"
+        "title": "Code Mark: Edit Highlight Tag"
       },
       {
         "command": "codemark.changeColor",
-        "title": "Code Mark: Change Highlight Color",
-        "category": "Code Mark"
+        "title": "Code Mark: Change Highlight Color"
       },
       {
         "command": "codemark.toggleHighlightBackground",
-        "title": "Code Mark: Toggle Highlight Backgrounds",
-        "category": "Code Mark"
+        "title": "Code Mark: Toggle Highlight Backgrounds"
       },
       {
         "command": "codemark.showPanel",
-        "title": "Code Mark: Show Highlights Panel",
-        "category": "Code Mark"
+        "title": "Code Mark: Show Highlights Panel"
       },
       {
         "command": "codemark.nextHighlight",
-        "title": "Code Mark: Next Highlight",
-        "category": "Code Mark"
+        "title": "Code Mark: Next Highlight"
       },
       {
         "command": "codemark.prevHighlight",
-        "title": "Code Mark: Previous Highlight",
-        "category": "Code Mark"
+        "title": "Code Mark: Previous Highlight"
       },
       {
         "command": "codemark.clearAllHighlights",
-        "title": "Code Mark: Clear All Highlights in File",
-        "category": "Code Mark"
+        "title": "Code Mark: Clear All Highlights in File"
       },
       {
         "command": "codemark.openSidebarSettings",
-        "title": "Code Mark: Open Settings",
-        "category": "Code Mark"
+        "title": "Code Mark: Open Settings"
+      },
+      {
+        "command": "codemark.setUpAiAssistants",
+        "title": "Code Mark: Let AI Assistants Highlight Code"
+      }
+    ],
+    "chatSkills": [
+      {
+        "path": "./skills/code-mark/SKILL.md"
       }
     ],
     "menus": {
@@ -91,22 +90,22 @@
         },
         {
           "command": "codemark.removeHighlight",
-          "when": "editorTextFocus",
+          "when": "editorTextFocus && codemark.fileHasHighlights",
           "group": "codemark@2"
         },
         {
           "command": "codemark.editTag",
-          "when": "editorTextFocus",
+          "when": "editorTextFocus && codemark.fileHasHighlights",
           "group": "codemark@3"
         },
         {
           "command": "codemark.changeColor",
-          "when": "editorTextFocus",
+          "when": "editorTextFocus && codemark.fileHasHighlights",
           "group": "codemark@4"
         },
         {
           "command": "codemark.toggleHighlightBackground",
-          "when": "editorTextFocus",
+          "when": "editorTextFocus && codemark.fileHasHighlights",
           "group": "codemark@5"
         }
       ]
@@ -175,8 +174,8 @@
           "type": "number",
           "default": 0.75,
           "minimum": 0.5,
-          "maximum": 1.0,
-          "description": "Minimum similarity ratio (0.5–1.0) for fuzzy content matching when re-applying highlights."
+          "maximum": 1,
+          "description": "How similar changed code must be (0.5–1.0) to still count as the highlighted code. Higher is stricter."
         },
         "codemark.highlightOpacity": {
           "type": "number",
@@ -188,7 +187,7 @@
         "codemark.duplicateHighlightWarning": {
           "type": "boolean",
           "default": true,
-          "description": "Show a non-blocking warning when the selected code appears to already be highlighted in this file."
+          "description": "Show a non-blocking warning when the selected code is already highlighted."
         }
       }
     }
@@ -197,11 +196,14 @@
     "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
-    "lint": "eslint src"
+    "lint": "eslint src",
+    "test": "npm run compile && node --test \"out/test/*.test.js\""
   },
   "devDependencies": {
     "@types/node": "^20.0.0",
     "@types/vscode": "^1.85.0",
-    "typescript": "^5.3.3"
+    "eslint": "^9.39.5",
+    "typescript": "^5.3.3",
+    "typescript-eslint": "^8.77.0"
   }
 }

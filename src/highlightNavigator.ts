@@ -3,37 +3,22 @@
 
 import * as vscode from "vscode";
 import { Highlight } from "./types";
-import { findRangeInDocument } from "./highlightMatcher";
+import { locateHighlight } from "./highlightLocator";
 import { getHighlightsForFile } from "./storage";
+import { fromStoredPath } from "./workspace";
 
 interface ResolvedHighlight {
   highlight: Highlight;
   range: vscode.Range;
 }
 
-function getWorkspaceRelativePath(uri: vscode.Uri): string {
-  const folders = vscode.workspace.workspaceFolders;
-  if (folders && folders.length > 0) {
-    return vscode.workspace.asRelativePath(uri, false);
-  }
-  return uri.fsPath;
-}
-
 function resolveHighlightsInEditor(
   editor: vscode.TextEditor,
-  highlights: Highlight[],
-  fuzzyThreshold: number
+  highlights: Highlight[]
 ): ResolvedHighlight[] {
   const resolved: ResolvedHighlight[] = [];
   for (const h of highlights) {
-    const range = findRangeInDocument(
-      editor.document,
-      h.codeSnippet,
-      h.codeHash,
-      fuzzyThreshold,
-      h.contextBefore,
-      h.contextAfter
-    );
+    const range = locateHighlight(editor.document, h);
     if (range) {
       resolved.push({ highlight: h, range });
     }
@@ -45,27 +30,20 @@ function resolveHighlightsInEditor(
   );
 }
 
-function getFuzzyThreshold(): number {
-  return vscode.workspace
-    .getConfiguration("codemark")
-    .get<number>("fuzzyMatchThreshold", 0.75);
-}
-
 export async function nextHighlight(
   context: vscode.ExtensionContext
 ): Promise<void> {
   const editor = vscode.window.activeTextEditor;
   if (!editor) { return; }
 
-  const filePath = getWorkspaceRelativePath(editor.document.uri);
-  const fileHighlights = getHighlightsForFile(context, filePath);
+  const fileHighlights = getHighlightsForFile(context, editor.document.uri);
 
   if (fileHighlights.length === 0) {
     vscode.window.setStatusBarMessage("$(bookmark) Code Mark: No highlights in this file.", 2500);
     return;
   }
 
-  const resolved = resolveHighlightsInEditor(editor, fileHighlights, getFuzzyThreshold());
+  const resolved = resolveHighlightsInEditor(editor, fileHighlights);
   if (resolved.length === 0) {
     vscode.window.setStatusBarMessage(
       "$(warning) Code Mark: No matches could be resolved in this file. The code may have changed significantly.",
@@ -96,15 +74,14 @@ export async function prevHighlight(
   const editor = vscode.window.activeTextEditor;
   if (!editor) { return; }
 
-  const filePath = getWorkspaceRelativePath(editor.document.uri);
-  const fileHighlights = getHighlightsForFile(context, filePath);
+  const fileHighlights = getHighlightsForFile(context, editor.document.uri);
 
   if (fileHighlights.length === 0) {
     vscode.window.setStatusBarMessage("$(bookmark) Code Mark: No highlights in this file.", 2500);
     return;
   }
 
-  const resolved = resolveHighlightsInEditor(editor, fileHighlights, getFuzzyThreshold());
+  const resolved = resolveHighlightsInEditor(editor, fileHighlights);
   if (resolved.length === 0) {
     vscode.window.setStatusBarMessage(
       "$(warning) Code Mark: No matches could be resolved in this file. The code may have changed significantly.",
@@ -117,7 +94,7 @@ export async function prevHighlight(
 
   // Find last highlight before cursor (in reverse)
   const beforeCursor = resolved.filter((r) => r.range.end.isBefore(cursor));
-  let target = beforeCursor.length > 0
+  const target = beforeCursor.length > 0
     ? beforeCursor[beforeCursor.length - 1]
     : resolved[resolved.length - 1]; // wrap to end
 
@@ -127,40 +104,27 @@ export async function prevHighlight(
   vscode.window.setStatusBarMessage(`$(arrow-up) Code Mark: ← [${tag}]`, 2500);
 }
 
-export async function jumpToHighlight(
-  filePath: string,
-  snippet: string,
-  codeHash: string,
-  fuzzyThreshold: number = 0.75,
-  contextBefore: string = "",
-  contextAfter: string = ""
-): Promise<void> {
-  // Open the file
-  const folders = vscode.workspace.workspaceFolders;
-  if (!folders) { return; }
+export async function jumpToHighlight(highlight: Highlight): Promise<void> {
+  const uri = fromStoredPath(highlight.filePath);
+  let editor: vscode.TextEditor;
+  try {
+    if (!uri) { throw new Error("No folder is open."); }
+    editor = await vscode.window.showTextDocument(uri);
+  } catch {
+    vscode.window.showWarningMessage(
+      `Code Mark: Could not open "${highlight.filePath}". The file may have been moved, renamed or deleted outside VS Code. The highlight remains saved for reference.`
+    );
+    return;
+  }
 
-  const absPath = vscode.Uri.joinPath(folders[0].uri, filePath);
-  const doc = await vscode.workspace.openTextDocument(absPath);
-  const editor = await vscode.window.showTextDocument(doc);
-
-  const range = findRangeInDocument(
-    doc,
-    snippet,
-    codeHash,
-    fuzzyThreshold,
-    contextBefore,
-    contextAfter
-  );
+  const range = locateHighlight(editor.document, highlight);
   if (!range) {
     vscode.window.showWarningMessage(
       "Code Mark: Could not locate this highlight in the file. The code may have changed, been moved, or been edited significantly. The highlight remains saved for reference."
     );
     return;
   }
-
-  // Select and reveal the range
-  editor.selection = new vscode.Selection(range.start, range.end);
-  editor.revealRange(range, vscode.TextEditorRevealType.InCenterIfOutsideViewport);
+  revealHighlight(editor, { highlight, range });
 }
 
 function revealHighlight(

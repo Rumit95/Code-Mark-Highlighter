@@ -7,81 +7,70 @@ import { Highlight, PRESET_COLORS, DEFAULT_TAGS } from "./types";
 import {
   loadHighlights,
   addHighlight,
-  removeHighlight,
+  removeHighlights,
   updateHighlight,
   getHighlightsForFile,
-  removeHighlightsForFile,
 } from "./storage";
-import { hashText } from "./highlightMatcher";
-import { applyHighlightsToEditor, findHighlightAtCursor } from "./decorationManager";
-import { SidebarProvider } from "./sidebarProvider";
+import { createAnchor, hashText } from "./highlightMatcher";
+import { findHighlightAtCursor, locateHighlight } from "./highlightLocator";
+import { toStoredPath } from "./workspace";
 
-function getFuzzyThreshold(): number {
-  return vscode.workspace
-    .getConfiguration("codemark")
-    .get<number>("fuzzyMatchThreshold", 0.75);
-}
+/** Redraws all visible editors and the sidebar. */
+export type Refresh = () => void;
 
-function getWorkspaceRelativePath(uri: vscode.Uri): string {
-  const folders = vscode.workspace.workspaceFolders;
-  if (folders && folders.length > 0) {
-    const rel = vscode.workspace.asRelativePath(uri, false);
-    return rel;
-  }
-  return uri.fsPath;
-}
-
-function isDuplicateSelection(
+/** Is this very piece of code (not just identical code elsewhere) already highlighted? */
+function isAlreadyHighlighted(
   context: vscode.ExtensionContext,
-  filePath: string,
-  snippet: string
+  document: vscode.TextDocument,
+  selection: vscode.Range
 ): boolean {
-  const trimmedSnippet = snippet.trim();
-  const all = getHighlightsForFile(context, filePath);
-  const normalizedSnippet = trimmedSnippet.replace(/\s+/g, " ");
-
-  return all.some((highlight) => {
-    if (!highlight || !highlight.codeSnippet) { return false; }
-    const existingSnippet = highlight.codeSnippet.trim();
-    const normalizedExisting = existingSnippet.replace(/\s+/g, " ");
-    return (
-      highlight.codeHash === hashText(trimmedSnippet) &&
-      (highlight.codeSnippet === trimmedSnippet ||
-        normalizedExisting === normalizedSnippet)
-    ) ||
-      (highlight.codeSnippet === trimmedSnippet &&
-        highlight.filePath === filePath);
+  const trimmed = (range: vscode.Range): string => {
+    const text = document.getText(range);
+    const start = document.offsetAt(range.start) + text.length - text.trimStart().length;
+    return `${start}:${text.trim().length}`;
+  };
+  return getHighlightsForFile(context, document.uri).some((h) => {
+    const range = locateHighlight(document, h);
+    return !!range && trimmed(range) === trimmed(selection);
   });
 }
 
-function showDuplicateHighlightNotice(snippet: string): void {
-  const preview = snippet.trim().slice(0, 28).replace(/\s+/g, " ");
-  const suffix = snippet.trim().length > 28 ? "…" : "";
-  const label = `${preview}${suffix}` || "selection";
-  vscode.window.showWarningMessage(
-    `Code Mark: Duplicate highlight detected for "${label}". The highlight was still added, but you may want to keep only one copy.`,
-    { modal: false }
+async function showDuplicateHighlightNotice(
+  context: vscode.ExtensionContext,
+  refresh: Refresh,
+  id: string
+): Promise<void> {
+  const choice = await vscode.window.showWarningMessage(
+    "Code Mark: This code was already highlighted, so it now has two highlights.",
+    "Remove the New One"
   );
-}
-
-/** Generate a UUID v4 */
-function uuidv4(): string {
-  return crypto.randomUUID();
+  if (choice && removeHighlights(context, [id])) { refresh(); }
 }
 
 /** Prompt user to choose a color from presets or enter custom hex */
 async function pickColor(currentColor?: string): Promise<string | undefined> {
-  const items = PRESET_COLORS.map((c) => ({
+  const isCurrent = (hex: string) => hex.toLowerCase() === currentColor?.toLowerCase();
+  const presets = PRESET_COLORS.map((c) => ({
     label: `${c.emoji}  ${c.label}`,
-    description: c.hex,
+    description: isCurrent(c.hex) ? `${c.hex} — current` : c.hex,
     hex: c.hex,
-    picked: c.hex === currentColor,
   }));
+  // The current color comes first, so it is preselected.
+  const items = [
+    ...presets.filter((item) => isCurrent(item.hex)),
+    ...presets.filter((item) => !isCurrent(item.hex)),
+  ];
+  if (currentColor && !PRESET_COLORS.some((c) => isCurrent(c.hex))) {
+    items.unshift({
+      label: "✏️  Custom color",
+      description: `${currentColor} — current`,
+      hex: currentColor,
+    });
+  }
   items.push({
     label: "✏️  Custom color…",
     description: "Enter a hex color code",
     hex: "__custom__",
-    picked: false,
   });
 
   const picked = await vscode.window.showQuickPick(items, {
@@ -106,21 +95,45 @@ async function pickColor(currentColor?: string): Promise<string | undefined> {
   return picked.hex;
 }
 
-/** Prompt user to choose or enter a tag */
+/**
+ * Prompt user to choose or enter a tag.
+ * Returns "" for no tag and undefined when cancelled.
+ */
 async function pickTag(currentTag?: string): Promise<string | undefined> {
+  type TagItem = vscode.QuickPickItem & { tag: string };
   return new Promise((resolve) => {
-    const quickPick = vscode.window.createQuickPick<
-      vscode.QuickPickItem & { tag: string }
-    >();
-    const tags = [...new Set([...DEFAULT_TAGS, ...(currentTag ? [currentTag] : [])])];
+    const quickPick = vscode.window.createQuickPick<TagItem>();
+    const noTag: TagItem = { label: currentTag ? "$(close) Remove tag" : "$(dash) No tag", tag: "" };
+    const suggestions: TagItem[] = DEFAULT_TAGS
+      .filter((tag) => tag !== currentTag)
+      .map((tag) => ({ label: tag, tag }));
+    const fixedItems = currentTag
+      ? [{ label: currentTag, description: "Current tag", tag: currentTag }, noTag, ...suggestions]
+      : [noTag, ...suggestions];
 
-    quickPick.items = tags.map((tag) => ({ label: tag, tag }));
-    quickPick.value = currentTag ?? "";
-    quickPick.placeholder = "Choose a suggested tag or type a note and press Enter";
+    quickPick.items = fixedItems;
+    quickPick.placeholder = "Choose a tag, or type your own and press Enter";
     quickPick.title = "Code Mark — Set Tag or Note";
+    quickPick.onDidChangeValue((value) => {
+      // Offer the typed text itself first, so Enter never picks a similar suggestion.
+      const typed = value.trim();
+      const existing = fixedItems.find((item) => item.tag.toLowerCase() === typed.toLowerCase());
+      if (!typed || existing) {
+        quickPick.items = fixedItems;
+        if (typed && existing) { quickPick.activeItems = [existing]; }
+        return;
+      }
+      const custom: TagItem = {
+        label: typed,
+        description: "Use this text",
+        tag: typed,
+        alwaysShow: true,
+      };
+      quickPick.items = [custom, ...fixedItems];
+      quickPick.activeItems = [custom];
+    });
     quickPick.onDidAccept(() => {
-      const selectedTag = quickPick.selectedItems[0]?.tag;
-      resolve((selectedTag ?? quickPick.value).trim());
+      resolve(quickPick.selectedItems[0]?.tag ?? quickPick.value.trim());
       quickPick.hide();
     });
     quickPick.onDidHide(() => {
@@ -135,7 +148,7 @@ async function pickTag(currentTag?: string): Promise<string | undefined> {
 
 export async function highlightCode(
   context: vscode.ExtensionContext,
-  sidebar: SidebarProvider
+  refresh: Refresh
 ): Promise<void> {
   const editor = vscode.window.activeTextEditor;
   if (!editor) {
@@ -155,64 +168,55 @@ export async function highlightCode(
     return;
   }
 
-  const documentText = editor.document.getText();
-  const selectionStart = editor.document.offsetAt(selection.start);
-  const selectionEnd = editor.document.offsetAt(selection.end);
-  const contextBefore = documentText.slice(Math.max(0, selectionStart - 120), selectionStart);
-  const contextAfter = documentText.slice(selectionEnd, selectionEnd + 120);
-
-  const filePath = getWorkspaceRelativePath(editor.document.uri);
-  const duplicateWarningEnabled = vscode.workspace
+  const document = editor.document;
+  const anchor = createAnchor(document.getText(), {
+    start: document.offsetAt(selection.start),
+    end: document.offsetAt(selection.end),
+  });
+  const warnAboutDuplicate = vscode.workspace
     .getConfiguration("codemark")
-    .get<boolean>("duplicateHighlightWarning", true);
+    .get<boolean>("duplicateHighlightWarning", true) &&
+    isAlreadyHighlighted(context, document, selection);
 
-  if (duplicateWarningEnabled && isDuplicateSelection(context, filePath, snippet)) {
-    showDuplicateHighlightNotice(snippet);
-  }
-
-  // Pick color
   const color = await pickColor();
   if (!color) { return; }
 
-  // Pick tag (optional)
   const tag = await pickTag();
+  if (tag === undefined) { return; }
 
   const now = new Date().toISOString();
   const highlight: Highlight = {
-    id: uuidv4(),
-    filePath: getWorkspaceRelativePath(editor.document.uri),
-    codeSnippet: snippet,
-    codeHash: hashText(snippet),
-    contextBefore,
-    contextAfter,
-    tag: tag || "",
+    id: crypto.randomUUID(),
+    filePath: toStoredPath(document.uri),
+    ...anchor,
+    codeHash: hashText(anchor.codeSnippet),
+    tag,
     color,
     createdAt: now,
     updatedAt: now,
   };
+  if (!addHighlight(context, highlight)) { return; }
 
-  addHighlight(context, highlight);
-
-  // Reapply all highlights to this editor
-  const fileHighlights = getHighlightsForFile(context, highlight.filePath);
-  applyHighlightsToEditor(editor, fileHighlights, getFuzzyThreshold());
-
-  sidebar.refresh();
+  refresh();
   vscode.window.setStatusBarMessage(`$(bookmark) Code Mark: Highlight added — [${tag || "No tag"}]`, 3000);
+  if (warnAboutDuplicate) {
+    void showDuplicateHighlightNotice(context, refresh, highlight.id);
+  }
 }
 
 // ─── Command: Remove Highlight ────────────────────────────────────────────────
 
 export async function removeHighlightCmd(
   context: vscode.ExtensionContext,
-  sidebar: SidebarProvider
+  refresh: Refresh
 ): Promise<void> {
   const editor = vscode.window.activeTextEditor;
   if (!editor) { return; }
 
-  const filePath = getWorkspaceRelativePath(editor.document.uri);
-  const fileHighlights = getHighlightsForFile(context, filePath);
-  const target = findHighlightAtCursor(editor, fileHighlights, getFuzzyThreshold());
+  const target = findHighlightAtCursor(
+    editor,
+    getHighlightsForFile(context, editor.document.uri)
+  );
 
   if (!target) {
     vscode.window.showInformationMessage(
@@ -221,94 +225,78 @@ export async function removeHighlightCmd(
     return;
   }
 
-  const confirm = await vscode.window.showQuickPick(["Yes, remove it", "Cancel"], {
-    placeHolder: `Remove highlight: "${target.tag || target.codeSnippet.slice(0, 40)}..."?`,
-    title: "Code Mark — Remove Highlight",
+  removeWithUndo(context, refresh, target);
+}
+
+/** Remove one highlight right away and offer to bring it back. */
+export function removeWithUndo(
+  context: vscode.ExtensionContext,
+  refresh: Refresh,
+  highlight: Highlight
+): void {
+  if (!removeHighlights(context, [highlight.id])) { return; }
+  refresh();
+  const name = highlight.tag ? `Highlight "${highlight.tag}"` : "Highlight";
+  void vscode.window.showInformationMessage(`Code Mark: ${name} removed.`, "Undo").then((choice) => {
+    const exists = loadHighlights(context).some((h) => h.id === highlight.id);
+    if (choice && !exists && addHighlight(context, highlight)) { refresh(); }
   });
-  if (confirm !== "Yes, remove it") { return; }
+}
 
-  removeHighlight(context, target.id);
-
-  const updated = getHighlightsForFile(context, filePath);
-  applyHighlightsToEditor(editor, updated, getFuzzyThreshold());
-
-  sidebar.refresh();
-  vscode.window.setStatusBarMessage("$(trash) Code Mark: Highlight removed.", 3000);
+/** The highlight with the given id (sidebar), or else the one at the cursor. */
+function findTarget(
+  context: vscode.ExtensionContext,
+  highlightId?: string
+): Highlight | undefined {
+  if (highlightId) {
+    return loadHighlights(context).find((h) => h.id === highlightId);
+  }
+  const editor = vscode.window.activeTextEditor;
+  const target = editor && findHighlightAtCursor(
+    editor,
+    getHighlightsForFile(context, editor.document.uri)
+  );
+  if (!target) {
+    vscode.window.showInformationMessage(
+      "Code Mark: No highlight was found at the cursor. Move onto a highlighted section or use the sidebar to choose a match."
+    );
+  }
+  return target;
 }
 
 // ─── Command: Edit Tag ────────────────────────────────────────────────────────
 
 export async function editTagCmd(
   context: vscode.ExtensionContext,
-  sidebar: SidebarProvider,
+  refresh: Refresh,
   highlightId?: string
 ): Promise<void> {
-  const editor = vscode.window.activeTextEditor;
-  if (!editor) { return; }
-
-  let target: Highlight | undefined;
-
-  if (highlightId) {
-    target = loadHighlights(context).find((h) => h.id === highlightId);
-  } else {
-    const filePath = getWorkspaceRelativePath(editor.document.uri);
-    const fileHighlights = getHighlightsForFile(context, filePath);
-    target = findHighlightAtCursor(editor, fileHighlights, getFuzzyThreshold());
-  }
-
-  if (!target) {
-    vscode.window.showInformationMessage(
-      "Code Mark: No highlight was found at the cursor. Move onto a highlighted section or use the sidebar to choose a match."
-    );
-    return;
-  }
+  const target = findTarget(context, highlightId);
+  if (!target) { return; }
 
   const newTag = await pickTag(target.tag);
   if (newTag === undefined) { return; }
 
-  updateHighlight(context, target.id, { tag: newTag });
-
-  const filePath = getWorkspaceRelativePath(editor.document.uri);
-  applyHighlightsToEditor(editor, getHighlightsForFile(context, filePath), getFuzzyThreshold());
-  sidebar.refresh();
-  vscode.window.setStatusBarMessage(`$(tag) Code Mark: Tag updated to "${newTag}".`, 3000);
+  if (!updateHighlight(context, target.id, { tag: newTag })) { return; }
+  refresh();
+  vscode.window.setStatusBarMessage(`$(tag) Code Mark: ${newTag ? `Tag updated to "${newTag}"` : "Tag removed"}.`, 3000);
 }
 
 // ─── Command: Change Color ────────────────────────────────────────────────────
 
 export async function changeColorCmd(
   context: vscode.ExtensionContext,
-  sidebar: SidebarProvider,
+  refresh: Refresh,
   highlightId?: string
 ): Promise<void> {
-  const editor = vscode.window.activeTextEditor;
-  if (!editor) { return; }
-
-  let target: Highlight | undefined;
-
-  if (highlightId) {
-    target = loadHighlights(context).find((h) => h.id === highlightId);
-  } else {
-    const filePath = getWorkspaceRelativePath(editor.document.uri);
-    const fileHighlights = getHighlightsForFile(context, filePath);
-    target = findHighlightAtCursor(editor, fileHighlights, getFuzzyThreshold());
-  }
-
-  if (!target) {
-    vscode.window.showInformationMessage(
-      "Code Mark: No highlight was found at the cursor. Move onto a highlighted section or use the sidebar to choose a match."
-    );
-    return;
-  }
+  const target = findTarget(context, highlightId);
+  if (!target) { return; }
 
   const newColor = await pickColor(target.color);
   if (!newColor) { return; }
 
-  updateHighlight(context, target.id, { color: newColor });
-
-  const filePath = getWorkspaceRelativePath(editor.document.uri);
-  applyHighlightsToEditor(editor, getHighlightsForFile(context, filePath), getFuzzyThreshold());
-  sidebar.refresh();
+  if (!updateHighlight(context, target.id, { color: newColor })) { return; }
+  refresh();
   vscode.window.setStatusBarMessage("$(symbol-color) Code Mark: Color updated.", 3000);
 }
 
@@ -316,13 +304,12 @@ export async function changeColorCmd(
 
 export async function clearAllHighlightsCmd(
   context: vscode.ExtensionContext,
-  sidebar: SidebarProvider
+  refresh: Refresh
 ): Promise<void> {
   const editor = vscode.window.activeTextEditor;
   if (!editor) { return; }
 
-  const filePath = getWorkspaceRelativePath(editor.document.uri);
-  const fileHighlights = getHighlightsForFile(context, filePath);
+  const fileHighlights = getHighlightsForFile(context, editor.document.uri);
 
   if (fileHighlights.length === 0) {
     vscode.window.showInformationMessage("Code Mark: No highlights in this file.");
@@ -338,8 +325,7 @@ export async function clearAllHighlightsCmd(
   );
   if (confirm !== "Yes, clear all") { return; }
 
-  removeHighlightsForFile(context, filePath);
-  applyHighlightsToEditor(editor, [], getFuzzyThreshold());
-  sidebar.refresh();
+  if (!removeHighlights(context, fileHighlights.map((h) => h.id))) { return; }
+  refresh();
   vscode.window.setStatusBarMessage("$(clear-all) Code Mark: All highlights cleared.", 3000);
 }

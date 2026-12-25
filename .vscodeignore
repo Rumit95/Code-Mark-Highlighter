@@ -1,10 +1,12 @@
 .vscode/**
 .vscode-test/**
 **/*.ts
-!out/**
+out/test/**
 src/**
 .gitignore
 **/*.map
 node_modules/**
 build.ps1
-PUBLISHING_GUIDE.md
+eslint.config.mjs
+docs/**
+resources/demo/**

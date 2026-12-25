@@ -13,6 +13,8 @@ export interface Highlight {
   /** Nearby source text used to distinguish identical snippets. */
   contextBefore?: string;
   contextAfter?: string;
+  /** True when identical code existed elsewhere in the file. */
+  duplicated?: boolean;
   /** User-assigned tag e.g. "TODO", "Bug", "Important" */
   tag: string;
   /** Hex color string e.g. "#FFD700" */
