@@ -20,7 +20,7 @@ AI assistants usually describe a problem in chat and leave you to find the code.
 - *"Mark the parts I should read first to understand this project."*
 - *"Highlight what you changed and what I should double-check."*
 
-![Setting up AI assistants, and the command an assistant runs to highlight a bug](resources/demo/ai.gif)
+![Asking Claude to find bugs, the highlights it adds with a reason for each, and clicking through them](resources/demo/ai.gif)
 
 | Assistant | Setup |
 |---|---|
